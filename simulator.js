@@ -653,6 +653,8 @@ function selecionarProximaTarefa(candidatos, tarefasExecutandoAnterior, cpuAtual
 // PARTE 5: MOTOR DE SIMULAÇÃO POR TICKS (PERIÓDICAS, SERVIDORES E APERIÓDICAS)
 // ============================================================================
 
+const MAX_SNAPSHOTS = 500;
+
 function salvarSnapshot() {
   const snapshot = {
     tickAtual: configSistema.tickAtual,
@@ -673,17 +675,23 @@ function salvarSnapshot() {
       ticksExecutadosContinuos: t.ticksExecutadosContinuos,
       sofreuPreempcaoQuantum: t.sofreuPreempcaoQuantum,
       indiceProximaChegada: t.indiceProximaChegada,
-      filaInstanciasEsporadica: JSON.parse(JSON.stringify(t.filaInstanciasEsporadica)),
+      filaInstanciasEsporadica: t.filaInstanciasEsporadica.map(item => ({ ...item })),
       capacidadeRestante: t.capacidadeRestante,
-      ssReposicoesPendentes: JSON.parse(JSON.stringify(t.ssReposicoesPendentes)),
+      ssReposicoesPendentes: t.ssReposicoesPendentes.map(item => ({ ...item })),
       ssInicioRajada: t.ssInicioRajada,
       ssConsumoAtual: t.ssConsumoAtual
     })),
-    gantt: JSON.parse(JSON.stringify(historicoExecucaoGantt)),
-    eventos: JSON.parse(JSON.stringify(eventosGantt))
+    ganttLength: historicoExecucaoGantt.length,
+    eventosLength: eventosGantt.length
   };
+
+  if (historicoEstados.length >= MAX_SNAPSHOTS) {
+    historicoEstados.shift();
+  }
   historicoEstados.push(snapshot);
-  document.getElementById('btnBack').disabled = false;
+
+  const btnBack = document.getElementById('btnBack');
+  if (btnBack && btnBack.disabled) btnBack.disabled = false;
 }
 
 function avancarTick(renderizar = true) {
@@ -699,19 +707,18 @@ function avancarTick(renderizar = true) {
   const tick = configSistema.tickAtual;
   log(`--- TICK ${tick} ---`);
 
-  // 1. Identifica quais tarefas/servidores executaram no tick anterior em cada CPU
-  const tarefasExecutandoAnterior = [];
-  for (let c = 0; c < configSistema.qtdCpus; c++) {
-    const registroAnterior = historicoExecucaoGantt.find(
-      h => h.tick === tick - 1 && h.cpu === c && h.taskId !== null && !h.viaServidor
-    );
-    if (registroAnterior) {
-      const taskAnterior = configSistema.tarefas.find(t => t.id === registroAnterior.taskId);
-      tarefasExecutandoAnterior[c] = (taskAnterior && (taskAnterior.estado === "PRONTA" || taskAnterior.estado === "EXECUTANDO"))
-        ? taskAnterior
-        : null;
-    } else {
-      tarefasExecutandoAnterior[c] = null;
+  // 1. Identifica quais tarefas/servidores executaram no tick anterior em cada CPU (busca reversa O(1))
+  const tarefasExecutandoAnterior = new Array(configSistema.qtdCpus).fill(null);
+  if (tick > 0) {
+    for (let i = historicoExecucaoGantt.length - 1; i >= 0; i--) {
+      const h = historicoExecucaoGantt[i];
+      if (h.tick < tick - 1) break;
+      if (h.tick === tick - 1 && h.cpu !== null && h.cpu !== undefined && h.taskId !== null && !h.viaServidor) {
+        const taskAnterior = configSistema.tarefas.find(t => t.id === h.taskId);
+        if (taskAnterior && (taskAnterior.estado === "PRONTA" || taskAnterior.estado === "EXECUTANDO")) {
+          tarefasExecutandoAnterior[h.cpu] = taskAnterior;
+        }
+      }
     }
   }
 
@@ -1079,8 +1086,14 @@ function retrocederTick() {
   configSistema.algoritmo = ultimoEstado.algoritmo;
   configSistema.quantum = ultimoEstado.quantum;
   configSistema.politicaAperiodica = ultimoEstado.politicaAperiodica;
-  historicoExecucaoGantt = ultimoEstado.gantt;
-  eventosGantt = ultimoEstado.eventos;
+
+  // Restaura os históricos em O(1) truncando apenas o que foi adicionado depois
+  historicoExecucaoGantt.length = ultimoEstado.ganttLength;
+  eventosGantt.length = ultimoEstado.eventosLength;
+
+  // Remove tarefas criadas dinamicamente após o snapshot salvo
+  const idsSalvos = new Set(ultimoEstado.tarefas.map(t => t.id));
+  configSistema.tarefas = configSistema.tarefas.filter(t => idsSalvos.has(t.id));
 
   ultimoEstado.tarefas.forEach(tSalva => {
     const tAtual = configSistema.tarefas.find(t => t.id === tSalva.id);
@@ -1098,6 +1111,32 @@ function retrocederTick() {
   desenharGantt();
 }
 
+function sistemaSemProgressoPossivel() {
+  const tarefasReais = configSistema.tarefas.filter(t => t.tipoTarefa !== "SERVIDOR");
+  const pendentes = tarefasReais.filter(t => {
+    if (t.tipoTarefa === "PERIODICA") return t.execucoesConcluidas < 10;
+    if (t.tipoTarefa === "APERIODICA") return t.estado !== "CONCLUIDA";
+    if (t.tipoTarefa === "ESPORADICA") return !(t.estado === "CONCLUIDA" && t.indiceProximaChegada >= t.instantesChegadaAbsolutos.length);
+    return false;
+  });
+
+  if (pendentes.length === 0) return false;
+
+  // Todas as tarefas restantes foram suspensas manualmente
+  if (!pendentes.some(t => t.estado !== "SUSPENSA")) return true;
+
+  // Só restam aperiódicas/esporádicas ativas, mas todos os servidores estão suspensos
+  const existePeriodicaAtiva = pendentes.some(t => t.tipoTarefa === "PERIODICA" && t.estado !== "SUSPENSA");
+  if (!existePeriodicaAtiva) {
+    const existeServidorAtivo = configSistema.tarefas.some(
+      t => t.tipoTarefa === "SERVIDOR" && t.estado !== "SUSPENSA"
+    );
+    if (!existeServidorAtivo) return true;
+  }
+
+  return false;
+}
+
 function executarTudo() {
   const maiorPeriodo = configSistema.tarefas.reduce((max, t) => Math.max(max, Math.abs(t.periodo) || 10), 10);
   const maxEventoEsp = configSistema.tarefas.reduce((max, t) => {
@@ -1106,16 +1145,28 @@ function executarTudo() {
   }, 0);
   const limiteSeguranca = Math.max(10000, maiorPeriodo * 25, maxEventoEsp + 500);
   let passos = 0;
+  let interrompidoPorBloqueio = false;
 
-  while (!todasTarefasConcluidas() && passos < limiteSeguranca) {
-    avancarTick(false);
-    passos++;
-  }
+  modoBatchLog = true;
+  try {
+    while (!todasTarefasConcluidas() && passos < limiteSeguranca) {
+      if (sistemaSemProgressoPossivel()) {
+        interrompidoPorBloqueio = true;
+        break;
+      }
+      avancarTick(false);
+      passos++;
+    }
 
-  if (todasTarefasConcluidas()) {
-    log(`Execução completa finalizada no tick ${configSistema.tickAtual}!`);
-  } else {
-    log(`AVISO: Simulação interrompida no limite de segurança (${limiteSeguranca} ticks).`);
+    if (todasTarefasConcluidas()) {
+      log(`Execução completa finalizada no tick ${configSistema.tickAtual}!`);
+    } else if (interrompidoPorBloqueio) {
+      log(`AVISO: Execução interrompida no tick ${configSistema.tickAtual} — tarefas ou servidores restantes estão SUSPENSOS.`);
+    } else {
+      log(`AVISO: Simulação interrompida no limite de segurança (${limiteSeguranca} ticks).`);
+    }
+  } finally {
+    descarregarBufferLog();
   }
 
   atualizarDropdownTarefas();
@@ -1125,7 +1176,7 @@ function executarTudo() {
 
 function todasTarefasConcluidas() {
   const tarefasReais = configSistema.tarefas.filter(t => t.tipoTarefa !== "SERVIDOR");
-  if (tarefasReais.length === 0) return false;
+  if (tarefasReais.length === 0) return true;
 
   return tarefasReais.every(t => {
     if (t.tipoTarefa === "PERIODICA") return t.execucoesConcluidas >= 10;
@@ -1186,7 +1237,6 @@ function preencherHachuradoDiagonal(ctx, x, y, w, h, corFundo) {
   ctx.restore();
 }
 
-// Helper para desenhar retângulo arredondado
 function desenharRetanguloArredondado(ctx, x, y, w, h, r) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
@@ -1216,28 +1266,51 @@ function desenharGantt() {
   }, 0);
 
   const totalTicks = Math.max(configSistema.tickAtual + 2, maxEventoVisivel + 1, 20);
-  const cellWidth = 52;
+  const MAX_CANVAS_WIDTH = 16000; // Seguro em Chrome, Firefox, Edge e Safari
   const cellHeight = 42;
   const marginLeft = 120;
   const marginTop = 45;
   const numCpus = configSistema.qtdCpus;
+  const larguraDisponivel = MAX_CANVAS_WIDTH - marginLeft - 30;
+
+  // Compacta cellWidth se necessário e usa janela deslizante se ainda exceder o limite seguro
+  let cellWidth = 52;
+  let tickInicio = 0;
+  let ticksExibidos = totalTicks;
+
+  if (totalTicks * cellWidth > larguraDisponivel) {
+    cellWidth = Math.max(30, Math.floor(larguraDisponivel / totalTicks));
+    if (totalTicks * cellWidth > larguraDisponivel) {
+      ticksExibidos = Math.floor(larguraDisponivel / cellWidth);
+      tickInicio = Math.max(0, totalTicks - ticksExibidos);
+    }
+  }
+  const tickFim = tickInicio + ticksExibidos;
 
   const alturaTarefas = tarefas.length * cellHeight;
   const alturaCPUs = numCpus * cellHeight;
   const marginBottom = 95;
 
-  canvas.width = marginLeft + totalTicks * cellWidth + 30;
+  canvas.width = marginLeft + ticksExibidos * cellWidth + 30;
   canvas.height = marginTop + alturaTarefas + 35 + alturaCPUs + marginBottom;
 
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+  if (tickInicio > 0) {
+    ctx.fillStyle = "#b45309";
+    ctx.font = "bold 11px Arial";
+    ctx.textAlign = "left";
+    ctx.fillText(`Janela: ticks ${tickInicio}–${tickFim} (limite de largura)`, 10, 18);
+  }
+
   // 1. Eixo X (Instantes de Tempo / Ticks)
   ctx.fillStyle = "#333333";
   ctx.font = "12px Arial";
   ctx.textAlign = "center";
-  for (let t = 0; t <= totalTicks; t++) {
-    const x = marginLeft + t * cellWidth;
+  for (let i = 0; i <= ticksExibidos; i++) {
+    const t = tickInicio + i;
+    const x = marginLeft + i * cellWidth;
     ctx.fillText(t.toString(), x, marginTop - 12);
 
     ctx.strokeStyle = "#e5e7eb";
@@ -1250,6 +1323,7 @@ function desenharGantt() {
 
   // 2. Eixo Y - Tarefas e Servidores (Req. 2.5: menor ID mais próximo do eixo X)
   const tarefasOrdenadasGantt = [...tarefas].sort((a, b) => compararIds(a.id, b.id));
+  const indiceTarefaMap = new Map(tarefasOrdenadasGantt.map((t, idx) => [t.id, idx]));
 
   tarefasOrdenadasGantt.forEach((task, index) => {
     const linhaVisual = (tarefasOrdenadasGantt.length - 1) - index;
@@ -1265,7 +1339,7 @@ function desenharGantt() {
 
     ctx.strokeStyle = "#cccccc";
     ctx.lineWidth = 1;
-    ctx.strokeRect(marginLeft, y, totalTicks * cellWidth, cellHeight);
+    ctx.strokeRect(marginLeft, y, ticksExibidos * cellWidth, cellHeight);
   });
 
   // 3. Eixo Y - Processadores
@@ -1283,22 +1357,23 @@ function desenharGantt() {
     ctx.fillText(`CPU ${c + 1}`, marginLeft - 10, yCpu + cellHeight / 2 + 4);
 
     ctx.strokeStyle = "#aaaaaa";
-    ctx.strokeRect(marginLeft, yCpu, totalTicks * cellWidth, cellHeight);
+    ctx.strokeRect(marginLeft, yCpu, ticksExibidos * cellWidth, cellHeight);
   }
 
   // 4. Desenho dos blocos diferenciados por tipo (Req. 2.1 e Req. 4 - Projeto B)
+  const padPill = cellWidth >= 42 ? 5 : 2;
   historicoExecucaoGantt.forEach(item => {
-    const x = marginLeft + item.tick * cellWidth;
+    if (item.tick < tickInicio || item.tick >= tickFim) return;
+    const x = marginLeft + (item.tick - tickInicio) * cellWidth;
 
     if (item.taskId !== null && item.taskId !== undefined) {
-      const taskIndex = tarefasOrdenadasGantt.findIndex(t => t.id === item.taskId);
-      if (taskIndex !== -1) {
+      const taskIndex = indiceTarefaMap.get(item.taskId);
+      if (taskIndex !== undefined) {
         const linhaVisual = (tarefasOrdenadasGantt.length - 1) - taskIndex;
         const yTask = marginTop + linhaVisual * cellHeight;
 
         if (item.estado === "EXECUTANDO") {
           if (item.tipoTarefa === "SERVIDOR") {
-            // Req. 4: Servidor com listras diagonais bem visíveis nas bordas + etiqueta branca limpa em 2 linhas no centro
             const boxX = x + 2;
             const boxY = yTask + 5;
             const boxW = cellWidth - 4;
@@ -1306,10 +1381,9 @@ function desenharGantt() {
 
             preencherHachuradoDiagonal(ctx, boxX, boxY, boxW, boxH, item.cor || "#d97706");
 
-            // Etiqueta central branca arredondada de alto contraste (deixa as listras diagonais visíveis em volta)
-            const pillW = boxW - 10;
+            const pillW = boxW - padPill * 2;
             const pillH = boxH - 8;
-            const pillX = boxX + 5;
+            const pillX = boxX + padPill;
             const pillY = boxY + 4;
 
             ctx.save();
@@ -1328,7 +1402,6 @@ function desenharGantt() {
             ctx.fillText(`${item.tarefaAtendidaId}`, x + cellWidth / 2, pillY + 20, pillW - 4);
             ctx.restore();
           } else if (item.tipoTarefa === "APERIODICA" || item.tipoTarefa === "ESPORADICA") {
-            // Req. 4: Tarefa Aperiódica/Esporádica executada via servidor recebe borda dupla espessa preta
             ctx.fillStyle = item.cor || "#9333ea";
             ctx.fillRect(x + 2, yTask + 6, cellWidth - 4, cellHeight - 12);
             ctx.strokeStyle = "#000000";
@@ -1340,7 +1413,6 @@ function desenharGantt() {
             ctx.textAlign = "center";
             ctx.fillText(`C${item.cpu + 1}`, x + cellWidth / 2, yTask + cellHeight / 2 + 4);
           } else {
-            // Tarefa Periódica padrão: bloco sólido limpo
             ctx.fillStyle = item.cor || "#333333";
             ctx.fillRect(x + 2, yTask + 6, cellWidth - 4, cellHeight - 12);
 
@@ -1360,7 +1432,6 @@ function desenharGantt() {
       }
     }
 
-    // Blocos na Seção das CPUs (evita desenhar duas vezes quando servidor atende tarefa no mesmo tick)
     if (item.cpu !== null && item.cpu !== undefined && !item.viaServidor) {
       const yCpu = yInicioCPUs + item.cpu * cellHeight;
 
@@ -1379,20 +1450,18 @@ function desenharGantt() {
         ctx.fillStyle = "#ffffff";
         ctx.textAlign = "center";
         if (item.tarefaAtendidaId) {
-          // Exibe Servidor na linha superior e Tarefa atendida na linha inferior sem cortar o texto
           ctx.font = "bold 9px Arial";
-          ctx.fillText(item.taskId, x + cellWidth / 2, yCpu + cellHeight / 2 - 2, cellWidth - 8);
+          ctx.fillText(item.taskId, x + cellWidth / 2, yCpu + cellHeight / 2 - 2, cellWidth - 6);
           ctx.font = "8.5px Arial";
-          ctx.fillText(`→${item.tarefaAtendidaId}`, x + cellWidth / 2, yCpu + cellHeight / 2 + 9, cellWidth - 8);
+          ctx.fillText(`→${item.tarefaAtendidaId}`, x + cellWidth / 2, yCpu + cellHeight / 2 + 9, cellWidth - 6);
         } else {
           ctx.font = "bold 10px Arial";
-          ctx.fillText(item.taskId, x + cellWidth / 2, yCpu + cellHeight / 2 + 3.5, cellWidth - 8);
+          ctx.fillText(item.taskId, x + cellWidth / 2, yCpu + cellHeight / 2 + 3.5, cellWidth - 6);
         }
       }
     }
   });
 
-  // Helper para ícones pretos com contorno branco sutil
   const desenharSimboloPreto = (texto, posX, posY, fonte) => {
     ctx.save();
     ctx.font = fonte;
@@ -1408,14 +1477,14 @@ function desenharGantt() {
 
   // 5. Desenho dos eventos nos instantes exatos, todos em preto
   eventosGantt.forEach(ev => {
-    if (ev.tick > totalTicks) return;
+    if (ev.tick < tickInicio || ev.tick > tickFim) return;
     if (ev.tipo !== "DEADLINE" && ev.tick > configSistema.tickAtual + 1) return;
 
-    const taskIndex = tarefasOrdenadasGantt.findIndex(t => t.id === ev.taskId);
-    if (taskIndex === -1) return;
+    const taskIndex = indiceTarefaMap.get(ev.taskId);
+    if (taskIndex === undefined) return;
 
     const linhaVisual = (tarefasOrdenadasGantt.length - 1) - taskIndex;
-    const x = marginLeft + ev.tick * cellWidth;
+    const x = marginLeft + (ev.tick - tickInicio) * cellWidth;
     const y = marginTop + linhaVisual * cellHeight;
 
     if (ev.tipo === "DEADLINE") {
@@ -1517,15 +1586,26 @@ function desenharLegendaGantt(ctx, yInicio) {
 
 function exportarGanttParaPNG() {
   const canvas = document.getElementById('ganttCanvas');
-  const imageURI = canvas.toDataURL("image/png");
+  if (!canvas || canvas.width === 0 || canvas.height === 0) {
+    alert("Não há gráfico renderizado para exportar.");
+    return;
+  }
 
-  const link = document.createElement('a');
-  link.download = `gantt_projeto_b_tick_${configSistema.tickAtual}.png`;
-  link.href = imageURI;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  log("Gráfico de Gantt exportado em PNG com sucesso!");
+  canvas.toBlob(blob => {
+    if (!blob) {
+      alert("Falha ao gerar o PNG do gráfico.");
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.download = `gantt_projeto_b_tick_${configSistema.tickAtual}.png`;
+    link.href = url;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    log("Gráfico de Gantt exportado em PNG com sucesso!");
+  }, "image/png");
 }
 
 // ============================================================================
@@ -1713,8 +1793,47 @@ function criarNovaTarefaDinamica() {
   }
 }
 
-function log(mensagem) {
+const MAX_LOG_LINES = 500;
+let modoBatchLog = false;
+let bufferBatchLog = [];
+
+function descarregarBufferLog() {
+  modoBatchLog = false;
+  if (bufferBatchLog.length === 0) return;
+
   const logBox = document.getElementById('logOutput');
-  logBox.innerHTML += `<div>&gt; ${mensagem}</div>`;
+  const fragment = document.createDocumentFragment();
+
+  bufferBatchLog.forEach(msg => {
+    const linha = document.createElement('div');
+    linha.textContent = `> ${msg}`;
+    fragment.appendChild(linha);
+  });
+
+  logBox.appendChild(fragment);
+  while (logBox.childElementCount > MAX_LOG_LINES) {
+    logBox.removeChild(logBox.firstElementChild);
+  }
+  logBox.scrollTop = logBox.scrollHeight;
+  bufferBatchLog = [];
+}
+
+function log(mensagem) {
+  if (modoBatchLog) {
+    if (bufferBatchLog.length >= MAX_LOG_LINES) {
+      bufferBatchLog.shift();
+    }
+    bufferBatchLog.push(mensagem);
+    return;
+  }
+
+  const logBox = document.getElementById('logOutput');
+  const linha = document.createElement('div');
+  linha.textContent = `> ${mensagem}`;
+  logBox.appendChild(linha);
+
+  while (logBox.childElementCount > MAX_LOG_LINES) {
+    logBox.removeChild(logBox.firstElementChild);
+  }
   logBox.scrollTop = logBox.scrollHeight;
 }
