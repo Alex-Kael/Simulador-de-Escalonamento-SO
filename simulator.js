@@ -9,6 +9,13 @@ function detectarTipoServidor(id) {
   return match ? match[1].toUpperCase() : null;
 }
 
+// Validação estrita de inteiros (rejeita "10abc", "3.5", espaços vazios, etc.)
+function parseIntEstrito(valor) {
+  const str = String(valor ?? "").trim();
+  if (!/^-?\d+$/.test(str)) return NaN;
+  return parseInt(str, 10);
+}
+
 // Interpreta e valida a lista de ocorrências de uma tarefa esporádica (Req. 1.3 - Projeto B)
 function parsearEventosEsporadica(listaEventosStr, ingressoBase, periodoMinimo) {
   if (!listaEventosStr || listaEventosStr.trim().length === 0) {
@@ -21,14 +28,13 @@ function parsearEventosEsporadica(listaEventosStr, ingressoBase, periodoMinimo) 
   }
 
   const relativos = partes.map(p => {
-    const val = parseInt(p, 10);
+    const val = parseIntEstrito(p);
     if (isNaN(val) || val < 0) {
       throw new Error(`Instante relativo inválido ('${p}') na lista_eventos. Deve ser inteiro >= 0.`);
     }
     return val;
   });
 
-  // Garante ordenação cronológica e valida a propriedade de período mínimo entre ocorrências consecutivas (Req. 1.3)
   for (let i = 1; i < relativos.length; i++) {
     if (relativos[i] < relativos[i - 1]) {
       throw new Error(`Os instantes em lista_eventos (${listaEventosStr}) devem estar em ordem crescente.`);
@@ -81,6 +87,7 @@ class TCB {
     this.ssReposicoesPendentes = []; // Usado pelo Sporadic Server (SSxx): [{ tickReposicao, quantidade }]
     this.ssInicioRajada = null;      // Tick em que a rajada ativa do SSxx começou
     this.ssConsumoAtual = 0;         // Capacidade consumida na rajada ativa do SSxx
+    this.ssAtivo = false;            // Indica se o SSxx está ativo atendendo/aguardando fila aperiódica
 
     // Estado inicial da tarefa/servidor
     if (this.tipoTarefa === "ESPORADICA") {
@@ -91,7 +98,10 @@ class TCB {
 
     this.tempoRestanteCPU = this.duracao;
     this.inicioCicloAtual = this.ingresso;
-    this.proximoIngresso = this.ingresso;
+    // Corrige recarga indevida de servidores PS/DS no Tick 1 quando ingresso === 0
+    this.proximoIngresso = (this.tipoTarefa === "SERVIDOR" && this.ingresso === 0)
+      ? this.periodo
+      : this.ingresso;
     this.deadlineAtual = this.ingresso + this.prazo;
     this.deadlinePerdidoRegistrado = false;
     this.execucoesConcluidas = 0;
@@ -103,6 +113,20 @@ class TCB {
   }
 }
 
+// Verifica se uma tarefa já concluiu todas as suas execuções (não consome mais banda)
+function tarefaEstaConcluida(t) {
+  if (t.tipoTarefa === "PERIODICA") {
+    return t.estado === "CONCLUIDA" || t.execucoesConcluidas >= 10;
+  }
+  if (t.tipoTarefa === "APERIODICA") {
+    return t.estado === "CONCLUIDA";
+  }
+  if (t.tipoTarefa === "ESPORADICA") {
+    return t.estado === "CONCLUIDA" && t.indiceProximaChegada >= t.instantesChegadaAbsolutos.length;
+  }
+  return false;
+}
+
 // Ordenação natural para IDs em string (ex.: "2" < "10" e "T2" < "T10"), case-insensitive (Req. 2.5 e 3.3.2)
 function compararIds(idA, idB) {
   return String(idA).localeCompare(String(idB), undefined, {
@@ -111,15 +135,267 @@ function compararIds(idA, idB) {
   });
 }
 
-// Escalonadores principais (RM e EDF) para tarefas periódicas e servidores (Req. 4 e 4.2)
+// Escalonadores principais (RM e EDF) com comparação e teste de escalonabilidade encapsulados (Req. 4.2)
 const Escalonadores = {
   RM: {
     nome: "Rate Monotonic",
-    comparar: (a, b) => a.periodo - b.periodo
+    comparar: (a, b) => a.periodo - b.periodo,
+    testarEscalonabilidade({ escalonaveis, qtdCpus, uTotalSistema, prazoMenorQuePeriodo, detalhes }) {
+      const nTarefasEscalona = escalonaveis.length;
+
+      if (qtdCpus === 1) {
+        const limiteLL = nTarefasEscalona * (Math.pow(2, 1 / nTarefasEscalona) - 1);
+        if (!prazoMenorQuePeriodo && uTotalSistema <= limiteLL + 1e-9) {
+          return {
+            escalonavel: true,
+            nivel: "ok",
+            mensagem: `ESCALONÁVEL (RM - Liu & Layland): U_total = ${(uTotalSistema * 100).toFixed(1)}% <= Limite ${(limiteLL * 100).toFixed(1)}% (1 CPU).`,
+            detalhes
+          };
+        }
+
+        const ordenadasRM = [...escalonaveis].sort((a, b) => a.t - b.t);
+        let rtaPassou = true;
+        for (let i = 0; i < ordenadasRM.length; i++) {
+          const ti = ordenadasRM[i];
+          let r = ti.c;
+          let iter = 0;
+          while (iter < 1000) {
+            let interferencia = 0;
+            for (let j = 0; j < ordenadasRM.length; j++) {
+              if (j === i) continue;
+              const tj = ordenadasRM[j];
+              if (tj.t <= ti.t) {
+                interferencia += Math.ceil(r / tj.t) * tj.c;
+              }
+            }
+            const rNovo = ti.c + interferencia;
+            if (rNovo === r) break;
+            r = rNovo;
+            if (r > ti.d) {
+              rtaPassou = false;
+              break;
+            }
+            iter++;
+          }
+          if (r > ti.d || iter >= 1000) {
+            rtaPassou = false;
+            break;
+          }
+        }
+
+        if (rtaPassou) {
+          return {
+            escalonavel: true,
+            nivel: "ok",
+            mensagem: `ESCALONÁVEL (RM - Teste Exato RTA): U_total = ${(uTotalSistema * 100).toFixed(1)}% aprovado na Análise de Tempo de Resposta (1 CPU).`,
+            detalhes
+          };
+        }
+
+        return {
+          escalonavel: false,
+          nivel: "fail",
+          mensagem: `NÃO ESCALONÁVEL (RM - Falha no Teste RTA): U_total = ${(uTotalSistema * 100).toFixed(1)}% excede o tempo de resposta garantido para os prazos informados (1 CPU).`,
+          detalhes
+        };
+      }
+
+      // Multiprocessador Global RM (m > 1): RTA Global de Bertogna & Cirinei (2007)
+      const ordenadasRM = [...escalonaveis].sort((a, b) => a.t - b.t);
+      const rCalculado = new Array(ordenadasRM.length).fill(null);
+      let rtaGlobalPassou = true;
+
+      for (let i = 0; i < ordenadasRM.length; i++) {
+        const ti = ordenadasRM[i];
+        let r = ti.c;
+        let iter = 0;
+
+        while (iter < 1000) {
+          let interferencia = 0;
+          const limiteInterferencia = r - ti.c + 1;
+
+          for (let j = 0; j < ordenadasRM.length; j++) {
+            if (j === i) continue;
+            const tj = ordenadasRM[j];
+            if (tj.t <= ti.t) {
+              const rjUpper = (tj.t < ti.t && rCalculado[j] !== null) ? rCalculado[j] : tj.d;
+              const janelaCarry = r + rjUpper - tj.c;
+              const nJobs = Math.max(0, Math.floor(janelaCarry / tj.t));
+              const resto = Math.max(0, janelaCarry - nJobs * tj.t);
+              const wj = nJobs * tj.c + Math.min(tj.c, resto);
+              interferencia += Math.min(wj, limiteInterferencia);
+            }
+          }
+
+          const rNovo = ti.c + Math.floor(interferencia / qtdCpus);
+          if (rNovo === r) break;
+          r = rNovo;
+          if (r > ti.d) {
+            rtaGlobalPassou = false;
+            break;
+          }
+          iter++;
+        }
+
+        if (r > ti.d || iter >= 1000) {
+          rtaGlobalPassou = false;
+          break;
+        }
+        rCalculado[i] = r;
+      }
+
+      if (rtaGlobalPassou) {
+        return {
+          escalonavel: true,
+          nivel: "ok",
+          mensagem: `ESCALONÁVEL (Global RM - RTA Bertogna & Cirinei): U_total = ${(uTotalSistema * 100).toFixed(1)}% aprovado para ${qtdCpus} CPUs.`,
+          detalhes
+        };
+      }
+
+      return {
+        escalonavel: false,
+        nivel: "fail",
+        mensagem: `NÃO ESCALONÁVEL (Global RM - Falha na RTA Multiprocessador): U_total = ${(uTotalSistema * 100).toFixed(1)}% não garante cumprimento dos prazos em ${qtdCpus} CPUs.`,
+        detalhes
+      };
+    }
   },
+
   EDF: {
     nome: "Earliest Deadline First",
-    comparar: (a, b) => a.deadlineAtual - b.deadlineAtual
+    comparar: (a, b) => a.deadlineAtual - b.deadlineAtual,
+    testarEscalonabilidade({
+      escalonaveis,
+      qtdCpus,
+      uTotalSistema,
+      dTotal,
+      maxUtilIndividual,
+      maxDensidadeIndividual,
+      prazoMenorQuePeriodo,
+      detalhes
+    }) {
+      if (qtdCpus === 1) {
+        if (!prazoMenorQuePeriodo && uTotalSistema <= 1.0 + 1e-9) {
+          return {
+            escalonavel: true,
+            nivel: "ok",
+            mensagem: `ESCALONÁVEL (EDF - Liu & Layland): U_total = ${(uTotalSistema * 100).toFixed(1)}% <= 100.0% (1 CPU).`,
+            detalhes
+          };
+        }
+        if (dTotal <= 1.0 + 1e-9) {
+          return {
+            escalonavel: true,
+            nivel: "ok",
+            mensagem: `ESCALONÁVEL (EDF - Densidade): Δ_total = ${(dTotal * 100).toFixed(1)}% <= 100.0% (1 CPU).`,
+            detalhes
+          };
+        }
+
+        if (uTotalSistema < 1.0 - 1e-9) {
+          const numerador = escalonaveis.reduce((acc, tk) => acc + Math.max(0, tk.t - tk.d) * tk.u, 0);
+          const lMax = Math.min(50000, Math.ceil(numerador / (1 - uTotalSistema)));
+          const pontosDeadline = new Set();
+          for (const tk of escalonaveis) {
+            for (let d = tk.d; d <= lMax; d += tk.t) {
+              pontosDeadline.add(d);
+              if (pontosDeadline.size > 50000) break;
+            }
+          }
+          if (pontosDeadline.size <= 50000) {
+            let dbfPassou = true;
+            for (const L of pontosDeadline) {
+              let demanda = 0;
+              for (const tk of escalonaveis) {
+                if (L >= tk.d) {
+                  demanda += (Math.floor((L - tk.d) / tk.t) + 1) * tk.c;
+                }
+              }
+              if (demanda > L) {
+                dbfPassou = false;
+                break;
+              }
+            }
+            if (dbfPassou) {
+              return {
+                escalonavel: true,
+                nivel: "ok",
+                mensagem: `ESCALONÁVEL (EDF - Teste Exato DBF): U_total = ${(uTotalSistema * 100).toFixed(1)}% aprovado no Critério de Demanda de Processador (1 CPU).`,
+                detalhes
+              };
+            }
+          }
+        }
+
+        return {
+          escalonavel: false,
+          nivel: "fail",
+          mensagem: `NÃO ESCALONÁVEL (EDF - 1 CPU): Δ_total = ${(dTotal * 100).toFixed(1)}% e Critério de Demanda de Processador (DBF) reprovado para os prazos informados.`,
+          detalhes
+        };
+      }
+
+      // Multiprocessador Global EDF (m > 1)
+      const limiteGFB = qtdCpus - (qtdCpus - 1) * maxUtilIndividual;
+      if (!prazoMenorQuePeriodo && uTotalSistema <= limiteGFB + 1e-9) {
+        return {
+          escalonavel: true,
+          nivel: "ok",
+          mensagem: `ESCALONÁVEL (Global EDF - GFB): U_total = ${(uTotalSistema * 100).toFixed(1)}% <= Limite Suficiente ${(limiteGFB * 100).toFixed(1)}% (${qtdCpus} CPUs).`,
+          detalhes
+        };
+      }
+
+      const limiteDensidadeGFB = qtdCpus - (qtdCpus - 1) * maxDensidadeIndividual;
+      if (dTotal <= limiteDensidadeGFB + 1e-9) {
+        return {
+          escalonavel: true,
+          nivel: "ok",
+          mensagem: `ESCALONÁVEL (Global EDF - Densidade Baker/GFB): Δ_total = ${(dTotal * 100).toFixed(1)}% <= Limite Suficiente ${(limiteDensidadeGFB * 100).toFixed(1)}% (${qtdCpus} CPUs).`,
+          detalhes
+        };
+      }
+
+      let bclPassou = true;
+      for (let k = 0; k < escalonaveis.length; k++) {
+        const tk = escalonaveis[k];
+        const dk = Math.min(tk.t, tk.d);
+        const folgaK = dk - tk.c + 1;
+        if (folgaK <= 0) {
+          bclPassou = false;
+          break;
+        }
+        let interferenciaTotal = 0;
+        for (let i = 0; i < escalonaveis.length; i++) {
+          if (i === k) continue;
+          const ti = escalonaveis[i];
+          const cargaI = Math.floor(dk / ti.t) * ti.c + Math.min(ti.c, dk % ti.t);
+          interferenciaTotal += Math.min(cargaI, folgaK);
+        }
+        if (interferenciaTotal >= qtdCpus * folgaK) {
+          bclPassou = false;
+          break;
+        }
+      }
+
+      if (bclPassou) {
+        return {
+          escalonavel: true,
+          nivel: "ok",
+          mensagem: `ESCALONÁVEL (Global EDF - Teste BCL): U_total = ${(uTotalSistema * 100).toFixed(1)}% aprovado na análise multiprocessador (${qtdCpus} CPUs).`,
+          detalhes
+        };
+      }
+
+      return {
+        escalonavel: false,
+        nivel: "fail",
+        mensagem: `NÃO ESCALONÁVEL (Global EDF): U_total = ${(uTotalSistema * 100).toFixed(1)}%, Δ_total = ${(dTotal * 100).toFixed(1)}% não atende aos critérios suficientes GFB/Baker/BCL para ${qtdCpus} CPUs.`,
+        detalhes
+      };
+    }
   }
 };
 
@@ -168,81 +444,143 @@ let eventosGantt = [];
 // ============================================================================
 
 // Avalia matematicamente tarefas periódicas, servidores, aperiódicas e esporádicas
-// ANTES de qualquer tarefa ser aceita e incluída na simulação (Requisito 3).
-function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus) {
-  const periodicas = listaTarefas.filter(t => t.tipoTarefa === "PERIODICA");
-  const servidoresFg = listaTarefas.filter(t => t.tipoTarefa === "SERVIDOR" && t.tipoServidor !== "BS");
-  const servidoresBg = listaTarefas.filter(t => t.tipoTarefa === "SERVIDOR" && t.tipoServidor === "BS");
-  const aperiodicas = listaTarefas.filter(t => t.tipoTarefa === "APERIODICA");
-  const esporadicas = listaTarefas.filter(t => t.tipoTarefa === "ESPORADICA");
+// ANTES de qualquer tarefa ou modificação ser aceita na simulação (Requisito 3).
+function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtual = 0) {
+  const tarefasAtivas = listaTarefas.filter(t => !tarefaEstaConcluida(t));
+  const qtdConcluidas = listaTarefas.length - tarefasAtivas.length;
+
+  const periodicas = tarefasAtivas.filter(t => t.tipoTarefa === "PERIODICA");
+  const servidoresFg = tarefasAtivas.filter(t => t.tipoTarefa === "SERVIDOR" && t.tipoServidor !== "BS");
+  const servidoresBg = tarefasAtivas.filter(t => t.tipoTarefa === "SERVIDOR" && t.tipoServidor === "BS");
+  const aperiodicas = tarefasAtivas.filter(t => t.tipoTarefa === "APERIODICA");
+  const esporadicas = tarefasAtivas.filter(t => t.tipoTarefa === "ESPORADICA");
 
   const detalhes = [];
+  if (qtdConcluidas > 0) {
+    detalhes.push(`Concluídas ignoradas: ${qtdConcluidas}`);
+  }
+
   let uPeriodicas = 0;
   let uServidoresFg = 0;
+  let uServidoresFgBanda = 0;
   let uEsporadicas = 0;
+  let dEsporadicas = 0;
   let dTotal = 0;
   let maxUtilIndividual = 0;
+  let maxDensidadeIndividual = 0;
   let prazoMenorQuePeriodo = false;
 
-  // 1. Utilização e densidade das tarefas periódicas
+  // Lista unificada com custos efetivos para análise RM/EDF (considera tempoRestanteCPU / capacidadeRestante editados)
+  const escalonaveis = [];
+
+  // 1. Utilização e densidade das tarefas periódicas ativas
   periodicas.forEach(t => {
-    const u = t.duracao / t.periodo;
-    const d = t.duracao / Math.min(t.periodo, t.prazo);
+    const cEfetivo = Math.max(t.duracao, t.tempoRestanteCPU || 0);
+    const u = cEfetivo / t.periodo;
+    const d = cEfetivo / Math.min(t.periodo, t.prazo);
     if (t.prazo < t.periodo) prazoMenorQuePeriodo = true;
     uPeriodicas += u;
     dTotal += d;
-    maxUtilIndividual = Math.max(maxUtilIndividual, d);
-    detalhes.push(`Periódica ${t.id}: U = ${t.duracao}/${t.periodo} = ${(u * 100).toFixed(1)}%`);
+    maxUtilIndividual = Math.max(maxUtilIndividual, u);
+    maxDensidadeIndividual = Math.max(maxDensidadeIndividual, d);
+    escalonaveis.push({
+      id: t.id,
+      c: cEfetivo,
+      t: t.periodo,
+      d: t.prazo,
+      u,
+      densidade: d
+    });
+    detalhes.push(`Periódica ${t.id}: U = ${cEfetivo}/${t.periodo} = ${(u * 100).toFixed(1)}% (D=${t.prazo})`);
   });
 
-  // 2. Utilização e largura de banda dos servidores
+  // 2. Utilização e largura de banda dos servidores ativos
   servidoresFg.forEach(s => {
-    const u = s.duracao / s.periodo;
-    const d = s.duracao / Math.min(s.periodo, s.prazo);
+    const cCarga = Math.max(s.duracao, s.capacidadeRestante || 0);
+    const uCarga = cCarga / s.periodo;
+    const uBanda = s.duracao / s.periodo;
+    const d = cCarga / Math.min(s.periodo, s.prazo);
     if (s.prazo < s.periodo) prazoMenorQuePeriodo = true;
-    uServidoresFg += u;
+    uServidoresFg += uCarga;
+    uServidoresFgBanda += uBanda;
     dTotal += d;
-    maxUtilIndividual = Math.max(maxUtilIndividual, d);
-    detalhes.push(`Servidor ${s.id} (${s.tipoServidor}): Banda U_s = ${s.duracao}/${s.periodo} = ${(u * 100).toFixed(1)}%`);
+    maxUtilIndividual = Math.max(maxUtilIndividual, uCarga);
+    maxDensidadeIndividual = Math.max(maxDensidadeIndividual, d);
+    escalonaveis.push({
+      id: s.id,
+      c: cCarga,
+      t: s.periodo,
+      d: s.prazo,
+      u: uCarga,
+      densidade: d
+    });
+    detalhes.push(`Servidor ${s.id} (${s.tipoServidor}): Banda U_s = ${cCarga}/${s.periodo} = ${(uCarga * 100).toFixed(1)}%`);
   });
 
   servidoresBg.forEach(s => {
-    detalhes.push(`Servidor ${s.id} (BS - Background): U_s = 0.0% (usa apenas tempo ocioso das CPUs)`);
+    detalhes.push(`Servidor ${s.id} (BS - Background): usa folga ociosa das CPUs (máx. 100%/servidor)`);
   });
 
-  // 3. Carga das tarefas esporádicas e aperiódicas
+  // 3. Carga das tarefas esporádicas e aperiódicas ativas
+  let erroEsporadicaIndividual = null;
   esporadicas.forEach(e => {
-    const u = e.duracao / e.periodoMinimo;
+    const cEfetivo = Math.max(e.duracao, e.tempoRestanteCPU || 0);
+    const limiteJanela = Math.min(e.periodoMinimo, e.prazo);
+    const u = cEfetivo / e.periodoMinimo;
+    const d = cEfetivo / limiteJanela;
     uEsporadicas += u;
-    detalhes.push(`Esporádica ${e.id}: U_max = ${e.duracao}/${e.periodoMinimo} = ${(u * 100).toFixed(1)}% (${e.instantesChegadaAbsolutos.length} ocorrências)`);
+    dEsporadicas += d;
+    if (cEfetivo > limiteJanela && !erroEsporadicaIndividual) {
+      erroEsporadicaIndividual = `NÃO ESCALONÁVEL: Esporádica '${e.id}' exige C=${cEfetivo}, maior que min(período mínimo=${e.periodoMinimo}, prazo=${e.prazo}) = ${limiteJanela}.`;
+    }
+    detalhes.push(`Esporádica ${e.id}: U_max = ${cEfetivo}/${e.periodoMinimo} = ${(u * 100).toFixed(1)}%, Δ = ${(d * 100).toFixed(1)}% (${e.instantesChegadaAbsolutos.length} ocorrências)`);
   });
 
+  const aperiodicasAvaliadas = [];
+  let erroAperiodicaIndividual = null;
   aperiodicas.forEach(a => {
-    detalhes.push(`Aperiódica ${a.id}: C = ${a.duracao} ticks, Prazo = ${a.prazo} (período = 0 na TCB)`);
+    const aguardando = a.estado === "AGUARDANDO_INGRESSO";
+    const cEfetivo = aguardando ? a.duracao : a.tempoRestanteCPU;
+    const inicio = aguardando ? a.ingresso : Math.max(tickAtual, a.inicioCicloAtual);
+    const fim = aguardando ? (a.ingresso + a.prazo) : a.deadlineAtual;
+    const janela = fim - inicio;
+    aperiodicasAvaliadas.push({ id: a.id, c: cEfetivo, inicio, fim, janela });
+
+    if ((janela <= 0 || cEfetivo > janela) && !erroAperiodicaIndividual) {
+      erroAperiodicaIndividual = `NÃO ESCALONÁVEL: Aperiódica '${a.id}' exige ${cEfetivo} tick(s) em uma janela de ${janela} tick(s) (duração > prazo disponível).`;
+    }
+    const densPct = janela > 0 ? ((cEfetivo / janela) * 100).toFixed(1) : "∞";
+    detalhes.push(`Aperiódica ${a.id}: C = ${cEfetivo}, Janela = ${janela}, Δ = ${densPct}%`);
   });
 
   const uTotalSistema = uPeriodicas + uServidoresFg;
   const totalServidores = servidoresFg.length + servidoresBg.length;
-  const nTarefasEscalona = periodicas.length + servidoresFg.length;
+  const nTarefasEscalona = escalonaveis.length;
 
-  // Verificação 1: Existência de servidor se houver tarefas aperiódicas ou esporádicas (Req. 1.1)
+  // Verificação 1: Existência de servidor se houver tarefas aperiódicas ou esporádicas ativas (Req. 1.1)
   if ((aperiodicas.length > 0 || esporadicas.length > 0) && totalServidores === 0) {
     return {
       escalonavel: false,
       nivel: "fail",
-      mensagem: "NÃO ESCALONÁVEL: Existem tarefas aperiódicas/esporádicas, mas nenhum servidor (BS/PS/DS/SS) foi configurado para atendê-las (Req. 1.1).",
+      mensagem: "NÃO ESCALONÁVEL: Existem tarefas aperiódicas/esporádicas ativas, mas nenhum servidor (BS/PS/DS/SS) foi configurado para atendê-las (Req. 1.1).",
       detalhes
     };
   }
 
-  // Verificação 2: Nenhuma tarefa/servidor individual pode exigir mais de 100% de 1 CPU
-  if (maxUtilIndividual > 1.0 + 1e-9) {
+  // Verificação 2: Viabilidade individual (nenhuma tarefa/servidor pode exigir > 100% de 1 CPU)
+  if (maxDensidadeIndividual > 1.0 + 1e-9) {
     return {
       escalonavel: false,
       nivel: "fail",
-      mensagem: `NÃO ESCALONÁVEL: Uma tarefa ou servidor possui densidade individual maior que 100% de uma CPU (${(maxUtilIndividual * 100).toFixed(1)}%).`,
+      mensagem: `NÃO ESCALONÁVEL: Uma tarefa periódica ou servidor possui densidade individual maior que 100% de uma CPU (${(maxDensidadeIndividual * 100).toFixed(1)}%).`,
       detalhes
     };
+  }
+  if (erroEsporadicaIndividual) {
+    return { escalonavel: false, nivel: "fail", mensagem: erroEsporadicaIndividual, detalhes };
+  }
+  if (erroAperiodicaIndividual) {
+    return { escalonavel: false, nivel: "fail", mensagem: erroAperiodicaIndividual, detalhes };
   }
 
   // Verificação 3: Condição necessária de capacidade total nas CPUs (U_total <= qtdCpus)
@@ -255,97 +593,98 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus) {
     };
   }
 
-  // Verificação 4: Capacidade dos servidores frente às esporádicas (se não houver Background Server)
-  if (esporadicas.length > 0 && servidoresBg.length === 0 && uEsporadicas > uServidoresFg + 1e-9) {
-    return {
-      escalonavel: false,
-      nivel: "fail",
-      mensagem: `NÃO ESCALONÁVEL: Utilização máxima das esporádicas (${(uEsporadicas * 100).toFixed(1)}%) supera a banda total dos servidores (${(uServidoresFg * 100).toFixed(1)}%).`,
-      detalhes
-    };
+  // Cálculo da banda efetiva disponível nos servidores (incluindo folga ociosa se houver Background Server)
+  const folgaOciosa = Math.max(0, qtdCpus - uTotalSistema);
+  const bandaBgDisponivel = servidoresBg.length > 0 ? Math.min(servidoresBg.length, folgaOciosa) : 0;
+  const bandaTotalServidores = Math.min(qtdCpus, uServidoresFgBanda + bandaBgDisponivel);
+
+  // Verificação 4: Capacidade dos servidores frente às esporádicas (vale com ou sem Background Server)
+  if (esporadicas.length > 0) {
+    if (uEsporadicas > bandaTotalServidores + 1e-9) {
+      return {
+        escalonavel: false,
+        nivel: "fail",
+        mensagem: `NÃO ESCALONÁVEL: Utilização máxima das esporádicas (${(uEsporadicas * 100).toFixed(1)}%) supera a banda efetiva dos servidores (${(bandaTotalServidores * 100).toFixed(1)}%).`,
+        detalhes
+      };
+    }
+    if (dEsporadicas > bandaTotalServidores + 1e-9) {
+      return {
+        escalonavel: false,
+        nivel: "fail",
+        mensagem: `NÃO ESCALONÁVEL: Densidade das esporádicas (${(dEsporadicas * 100).toFixed(1)}%) excede a banda efetiva dos servidores (${(bandaTotalServidores * 100).toFixed(1)}%).`,
+        detalhes
+      };
+    }
   }
 
-  // Verificação 5: Critério específico do algoritmo escolhido (RM vs EDF)
-  if (algoritmo === "EDF") {
-    const limiteEdf = qtdCpus - (qtdCpus - 1) * maxUtilIndividual;
-    if (!prazoMenorQuePeriodo && uTotalSistema <= limiteEdf + 1e-9) {
+  // Verificação 5: Validação de demanda (DBF por intervalo) das tarefas aperiódicas frente à banda dos servidores
+  if (aperiodicasAvaliadas.length > 0) {
+    if (bandaTotalServidores <= 1e-9) {
       return {
-        escalonavel: true,
-        nivel: "ok",
-        mensagem: `ESCALONÁVEL (EDF): U_total = ${(uTotalSistema * 100).toFixed(1)}% <= Limite Suficiente ${(limiteEdf * 100).toFixed(1)}% (${qtdCpus} CPU(s)).`,
+        escalonavel: false,
+        nivel: "fail",
+        mensagem: "NÃO ESCALONÁVEL: Não há banda de servidor nem folga ociosa disponível para atender às tarefas aperiódicas.",
         detalhes
       };
     }
-    if (dTotal <= qtdCpus + 1e-9) {
-      return {
-        escalonavel: true,
-        nivel: "ok",
-        mensagem: `ESCALONÁVEL (EDF - Densidade): Δ_total = ${(dTotal * 100).toFixed(1)}% <= ${qtdCpus * 100}% (${qtdCpus} CPU(s)).`,
-        detalhes
-      };
+
+    const iniciosUnicos = [...new Set(aperiodicasAvaliadas.map(a => a.inicio))];
+    const finsUnicos = [...new Set(aperiodicasAvaliadas.map(a => a.fim))];
+
+    for (const t1 of iniciosUnicos) {
+      for (const t2 of finsUnicos) {
+        if (t2 <= t1) continue;
+        const demandaIntervalo = aperiodicasAvaliadas.reduce(
+          (acc, a) => (a.inicio >= t1 && a.fim <= t2 ? acc + a.c : acc),
+          0
+        );
+        if (demandaIntervalo === 0) continue;
+
+        const capacidadeIntervalo = (t2 - t1) * bandaTotalServidores;
+        if (demandaIntervalo > capacidadeIntervalo + 1e-9) {
+          return {
+            escalonavel: false,
+            nivel: "fail",
+            mensagem: `NÃO ESCALONÁVEL (Aperiódicas): Demanda de ${demandaIntervalo} tick(s) no intervalo [${t1}, ${t2}] excede a capacidade efetiva dos servidores (${capacidadeIntervalo.toFixed(2)} ticks com banda ${(bandaTotalServidores * 100).toFixed(1)}%).`,
+            detalhes
+          };
+        }
+      }
     }
+  }
+
+  // Se não há tarefas periódicas nem servidores foreground ativos, sistema já foi validado acima
+  if (nTarefasEscalona === 0) {
     return {
       escalonavel: true,
-      nivel: "warn",
-      mensagem: `ADMITIDO COM RESSALVA (EDF): U_total = ${(uTotalSistema * 100).toFixed(1)}% <= ${qtdCpus * 100}%, mas prazos restritos (D < T) podem gerar atrasos pontuais.`,
-      detalhes
-    };
-  } else {
-    // Rate Monotonic (RM): Limite de Liu & Layland + Análise de Tempo de Resposta (RTA)
-    const limiteLL = nTarefasEscalona > 0
-      ? qtdCpus * nTarefasEscalona * (Math.pow(2, 1 / nTarefasEscalona) - 1)
-      : qtdCpus;
-
-    if (!prazoMenorQuePeriodo && uTotalSistema <= limiteLL + 1e-9) {
-      return {
-        escalonavel: true,
-        nivel: "ok",
-        mensagem: `ESCALONÁVEL (RM - Liu & Layland): U_total = ${(uTotalSistema * 100).toFixed(1)}% <= Limite ${(limiteLL * 100).toFixed(1)}% (${qtdCpus} CPU(s)).`,
-        detalhes
-      };
-    }
-
-    // Análise de Tempo de Resposta (RTA) quando U_total está entre o limite de Liu & Layland e qtdCpus
-    const ordenadasRM = [...periodicas, ...servidoresFg].sort((a, b) => a.periodo - b.periodo);
-    let rtaPassou = true;
-    for (let i = 0; i < ordenadasRM.length; i++) {
-      const ti = ordenadasRM[i];
-      let r = ti.duracao;
-      let iter = 0;
-      while (iter < 100) {
-        let interferencia = 0;
-        for (let j = 0; j < i; j++) {
-          const tj = ordenadasRM[j];
-          interferencia += Math.ceil(r / tj.periodo) * tj.duracao;
-        }
-        const rNovo = ti.duracao + Math.floor(interferencia / qtdCpus);
-        if (rNovo === r) break;
-        r = rNovo;
-        if (r > ti.prazo) {
-          rtaPassou = false;
-          break;
-        }
-        iter++;
-      }
-      if (r > ti.prazo) rtaPassou = false;
-    }
-
-    if (rtaPassou) {
-      return {
-        escalonavel: true,
-        nivel: "ok",
-        mensagem: `ESCALONÁVEL (RM - Teste Exato RTA): U_total = ${(uTotalSistema * 100).toFixed(1)}% aprovado na Análise de Tempo de Resposta.`,
-        detalhes
-      };
-    }
-
-    return {
-      escalonavel: false,
-      nivel: "fail",
-      mensagem: `NÃO ESCALONÁVEL (RM - Falha no Teste RTA): U_total = ${(uTotalSistema * 100).toFixed(1)}% excede o tempo de resposta garantido para os prazos informados.`,
+      nivel: "ok",
+      mensagem: `ESCALONÁVEL (${algoritmo}): Nenhuma tarefa periódica/servidor foreground ativo pendente (${qtdCpus} CPU(s)).`,
       detalhes
     };
   }
+
+  // Verificação 6: Critério específico delegado ao escalonador registrado (Req. 4.2)
+  const escalonador = Escalonadores[algoritmo];
+  if (!escalonador || typeof escalonador.testarEscalonabilidade !== "function") {
+    return {
+      escalonavel: false,
+      nivel: "fail",
+      mensagem: `NÃO ESCALONÁVEL: Algoritmo '${algoritmo}' não possui teste de escalonabilidade implementado.`,
+      detalhes
+    };
+  }
+
+  return escalonador.testarEscalonabilidade({
+    escalonaveis,
+    qtdCpus,
+    uTotalSistema,
+    dTotal,
+    maxUtilIndividual,
+    maxDensidadeIndividual,
+    prazoMenorQuePeriodo,
+    detalhes
+  });
 }
 
 function atualizarPainelEscalonabilidade(resultado) {
@@ -381,6 +720,11 @@ function registrarEventosIniciaisTickZero(tarefas) {
   });
 }
 
+function atualizarNomeArquivoExibido(nome) {
+  const el = document.getElementById('fileNameDisplay');
+  if (el) el.textContent = nome;
+}
+
 // Carrega valores padrão demonstrando Projeto B (Periódicas + Deferrable Server + Aperiódica + Esporádica)
 function carregarCenarioPadrao() {
   ultimoConteudoTexto = null;
@@ -401,13 +745,14 @@ function carregarCenarioPadrao() {
     new TCB("Esp01", "DC2626", "1", "1", "-7", "5", "0, 7, 15")
   ];
 
-  const teste = executarTesteEscalonabilidade(tarefasIniciais, configSistema.algoritmo, configSistema.qtdCpus);
+  const teste = executarTesteEscalonabilidade(tarefasIniciais, configSistema.algoritmo, configSistema.qtdCpus, 0);
   atualizarPainelEscalonabilidade(teste);
 
   configSistema.tarefas = tarefasIniciais;
   configSistema.tarefas.sort((a, b) => compararIds(b.id, a.id));
   registrarEventosIniciaisTickZero(configSistema.tarefas);
 
+  atualizarNomeArquivoExibido("Cenário padrão");
   document.getElementById('logOutput').innerHTML = "";
   log(`Sistema inicializado (Projeto B): Algoritmo=${configSistema.algoritmo}, Quantum=${configSistema.quantum}, CPUs=${configSistema.qtdCpus}, Política Fila=${configSistema.politicaAperiodica}`);
   log(`Teste de Escalonabilidade: ${teste.mensagem}`);
@@ -459,7 +804,8 @@ function carregarArquivoConfig(e) {
       const conteudo = evt.target.result;
       parseConfigFile(conteudo);
       ultimoConteudoTexto = conteudo;
-      log(`Arquivo carregado e aprovado no Teste de Escalonabilidade! Algoritmo: ${configSistema.algoritmo}, Quantum: ${configSistema.quantum}, CPUs: ${configSistema.qtdCpus}`);
+      atualizarNomeArquivoExibido(file.name);
+      log(`Arquivo '${file.name}' carregado e aprovado no Teste de Escalonabilidade! Algoritmo: ${configSistema.algoritmo}, Quantum: ${configSistema.quantum}, CPUs: ${configSistema.qtdCpus}`);
 
       document.getElementById('btnStep').disabled = false;
       document.getElementById('btnRunAll').disabled = false;
@@ -471,10 +817,11 @@ function carregarArquivoConfig(e) {
       desenharGantt();
     } catch (err) {
       alert(`Erro no Arquivo de Configuração: ${err.message}`);
-      log(`ERRO DE CONFIGURAÇÃO: ${err.message}`);
+      log(`ERRO DE CONFIGURAÇÃO (${file.name}): ${err.message}`);
     }
   };
   reader.readAsText(file);
+  e.target.value = "";
 }
 
 // Interpreta e valida o arquivo texto conforme Parte A (Req. 3.3) e Parte B (Req. 1, 2 e 3)
@@ -498,8 +845,8 @@ function parseConfigFile(conteudoTexto) {
   }
 
   const algo = pGlobal[0].trim().toUpperCase();
-  const quantum = parseInt(pGlobal[1].trim(), 10);
-  const qtdCpus = parseInt(pGlobal[2].trim(), 10);
+  const quantum = parseIntEstrito(pGlobal[1]);
+  const qtdCpus = parseIntEstrito(pGlobal[2]);
 
   if (!Escalonadores[algo]) {
     throw new Error(`Algoritmo '${pGlobal[0].trim()}' não suportado. Use RM ou EDF.`);
@@ -508,11 +855,12 @@ function parseConfigFile(conteudoTexto) {
     throw new Error(`Quantum inválido ('${pGlobal[1].trim()}'). Deve ser um inteiro >= 0.`);
   }
   if (isNaN(qtdCpus) || qtdCpus < 1) {
-    throw new Error(`Quantidade de CPUs inválida ('${pGlobal[2].trim()}'). Deve ser >= 1.`);
+    throw new Error(`Quantidade de CPUs inválida ('${pGlobal[2].trim()}'). Deve ser um inteiro >= 1.`);
   }
 
   const tarefasLidas = [];
   const idsRegistrados = new Set();
+  const coresRegistradas = new Set();
 
   for (let i = 1; i < linhasValidas.length; i++) {
     const pTask = linhasValidas[i].split(';');
@@ -522,10 +870,10 @@ function parseConfigFile(conteudoTexto) {
 
     const id = pTask[0].trim();
     const cor = pTask[1].trim();
-    const ingresso = parseInt(pTask[2].trim(), 10);
-    const duracao = parseInt(pTask[3].trim(), 10);
-    const periodo = parseInt(pTask[4].trim(), 10);
-    const prazo = parseInt(pTask[5].trim(), 10);
+    const ingresso = parseIntEstrito(pTask[2]);
+    const duracao = parseIntEstrito(pTask[3]);
+    const periodo = parseIntEstrito(pTask[4]);
+    const prazo = parseIntEstrito(pTask[5]);
     const eventos = pTask[6] ? pTask[6].trim() : "";
 
     if (!id) throw new Error(`Linha ${i + 1}: O ID da tarefa não pode ser vazio.`);
@@ -539,40 +887,44 @@ function parseConfigFile(conteudoTexto) {
     if (!/^#?[0-9A-Fa-f]{6}$/.test(cor)) {
       throw new Error(`Linha ${i + 1} (Tarefa ${id}): Cor RGB hexadecimal inválida ('${cor}').`);
     }
+
+    const corNormalizada = (cor.startsWith('#') ? cor : `#${cor}`).toUpperCase();
+    if (coresRegistradas.has(corNormalizada)) {
+      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Cor duplicada '${corNormalizada}'. Cada tarefa deve possuir uma cor diferente (Req. 2.1).`);
+    }
+    coresRegistradas.add(corNormalizada);
+
     if (isNaN(ingresso) || ingresso < 0) {
-      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Instante de ingresso inválido.`);
+      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Instante de ingresso inválido ('${pTask[2].trim()}'). Deve ser um inteiro >= 0.`);
     }
     if (isNaN(duracao) || duracao <= 0) {
-      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Duração deve ser maior que zero.`);
+      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Duração inválida ('${pTask[3].trim()}'). Deve ser um inteiro > 0.`);
     }
     if (isNaN(periodo)) {
-      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Período inválido (use >0 periódica/servidor, 0 aperiódica, <0 esporádica).`);
+      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Período inválido ('${pTask[4].trim()}'). Use inteiro >0 periódica/servidor, 0 aperiódica, <0 esporádica.`);
     }
     if (isNaN(prazo) || prazo <= 0) {
-      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Prazo (deadline) deve ser maior que zero.`);
+      throw new Error(`Linha ${i + 1} (Tarefa ${id}): Prazo inválido ('${pTask[5].trim()}'). Deve ser um inteiro > 0.`);
     }
 
-    // Valida se um ID com prefixo de servidor (BS/PS/DS/SS) tem período > 0
     if (detectarTipoServidor(id) && periodo <= 0) {
       throw new Error(`Linha ${i + 1} (Servidor ${id}): Servidores devem ser configurados como tarefas periódicas (período > 0).`);
     }
 
-    // Cria a TCB (valida automaticamente período mínimo e lista_eventos de esporádicas - Req. 1.3)
-    const task = new TCB(id, cor, ingresso, duracao, periodo, prazo, eventos);
+    const task = new TCB(id, corNormalizada, ingresso, duracao, periodo, prazo, eventos);
     tarefasLidas.push(task);
   }
 
-  // Requisito 3 (Projeto B): Executar o teste de escalonabilidade ANTES de aceitar as tarefas na simulação
-  const resultadoTeste = executarTesteEscalonabilidade(tarefasLidas, algo, qtdCpus);
-  atualizarPainelEscalonabilidade(resultadoTeste);
-
-  document.getElementById('logOutput').innerHTML = "";
-  log(`Teste de Escalonabilidade: ${resultadoTeste.mensagem}`);
-  resultadoTeste.detalhes.forEach(d => log(`   • ${d}`));
-
+  // Valida escalonabilidade ANTES de limpar log ou sobrescrever o painel do cenário atual
+  const resultadoTeste = executarTesteEscalonabilidade(tarefasLidas, algo, qtdCpus, 0);
   if (!resultadoTeste.escalonavel) {
     throw new Error(resultadoTeste.mensagem);
   }
+
+  atualizarPainelEscalonabilidade(resultadoTeste);
+  document.getElementById('logOutput').innerHTML = "";
+  log(`Teste de Escalonabilidade: ${resultadoTeste.mensagem}`);
+  resultadoTeste.detalhes.forEach(d => log(`   • ${d}`));
 
   configSistema.algoritmo = algo;
   configSistema.quantum = quantum;
@@ -664,7 +1016,12 @@ function salvarSnapshot() {
     tarefas: configSistema.tarefas.map(t => ({
       id: t.id,
       estado: t.estado,
+      duracao: t.duracao,
+      periodo: t.periodo,
+      periodoMinimo: t.periodoMinimo,
       prazo: t.prazo,
+      listaEventos: t.listaEventos,
+      instantesChegadaAbsolutos: [...t.instantesChegadaAbsolutos],
       tempoRestanteCPU: t.tempoRestanteCPU,
       inicioCicloAtual: t.inicioCicloAtual,
       proximoIngresso: t.proximoIngresso,
@@ -676,10 +1033,12 @@ function salvarSnapshot() {
       sofreuPreempcaoQuantum: t.sofreuPreempcaoQuantum,
       indiceProximaChegada: t.indiceProximaChegada,
       filaInstanciasEsporadica: t.filaInstanciasEsporadica.map(item => ({ ...item })),
+      capacidadeMaxima: t.capacidadeMaxima,
       capacidadeRestante: t.capacidadeRestante,
       ssReposicoesPendentes: t.ssReposicoesPendentes.map(item => ({ ...item })),
       ssInicioRajada: t.ssInicioRajada,
-      ssConsumoAtual: t.ssConsumoAtual
+      ssConsumoAtual: t.ssConsumoAtual,
+      ssAtivo: t.ssAtivo
     })),
     ganttLength: historicoExecucaoGantt.length,
     eventosLength: eventosGantt.length
@@ -744,16 +1103,18 @@ function avancarTick(renderizar = true) {
       }
 
       if (t.estado === "ESPERANDO_PERIODO" && tick >= t.proximoIngresso) {
+        // Ancora o novo ciclo na grade nominal (proximoIngresso) para não deslocar deadlines após deadline miss
+        const releaseNominal = t.proximoIngresso;
         t.estado = "PRONTA";
         t.tempoRestanteCPU = t.duracao;
-        t.inicioCicloAtual = tick;
-        t.deadlineAtual = tick + t.prazo;
+        t.inicioCicloAtual = releaseNominal;
+        t.deadlineAtual = releaseNominal + t.prazo;
         t.deadlinePerdidoRegistrado = false;
         t.ticksExecutadosContinuos = 0;
         t.sofreuPreempcaoQuantum = false;
-        eventosGantt.push({ tick: tick, taskId: t.id, tipo: "INGRESSO" });
+        eventosGantt.push({ tick: releaseNominal, taskId: t.id, tipo: "INGRESSO" });
         eventosGantt.push({ tick: t.deadlineAtual, taskId: t.id, tipo: "DEADLINE" });
-        log(`Periódica '${t.id}' REATIVADA (Deadline: ${t.deadlineAtual}).`);
+        log(`Periódica '${t.id}' REATIVADA (Ingresso nominal: ${releaseNominal}, Deadline: ${t.deadlineAtual}).`);
       }
     }
 
@@ -799,8 +1160,10 @@ function avancarTick(renderizar = true) {
     // --- D) SERVIDORES (BSxx, PSxx, DSxx, SSxx - Req. 2 e 2.1) ---
     if (t.tipoTarefa === "SERVIDOR" && t.estado !== "SUSPENSA") {
       if (t.tipoServidor === "BS") {
-        if (tick >= t.ingresso) {
+        // Não sobrescreve "EXECUTANDO" para permitir expiração de quantum do BS
+        if (t.estado === "AGUARDANDO_INGRESSO" && tick >= t.ingresso) {
           t.estado = "PRONTA";
+          eventosGantt.push({ tick: tick, taskId: t.id, tipo: "INGRESSO" });
         }
       } else if (t.tipoServidor === "PS" || t.tipoServidor === "DS") {
         // Polling Server (PS) e Deferrable Server (DS): recarregam capacidade C_s a cada período T_s
@@ -836,7 +1199,9 @@ function avancarTick(renderizar = true) {
               t.inicioCicloAtual = tick;
               t.deadlineAtual = tick + t.prazo;
             }
-            t.estado = "PRONTA";
+            if (t.estado === "ESPERANDO_PERIODO") {
+              t.estado = "PRONTA";
+            }
             log(`Sporadic Server ${t.id} REPÔS +${somaReposta} de capacidade (Disponível: ${t.capacidadeRestante}/${t.capacidadeMaxima}).`);
           }
         }
@@ -889,7 +1254,27 @@ function avancarTick(renderizar = true) {
     t.cpuAtual = -1;
   });
 
-  // Regra específica do Polling Server (PSxx): se está no momento de polling/ativo e a fila aperiódica está vazia,
+  // Regra do Dynamic Sporadic Server (SSxx): ao sair de ocioso com capacidade cheia (ou deadline expirado),
+  // atualiza o deadline para tick + prazo antes da disputa de prioridades sob EDF.
+  configSistema.tarefas.forEach(s => {
+    if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "SS" && s.estado !== "SUSPENSA" && tick >= s.ingresso) {
+      if (filaAperiodicaGlobal.length === 0 || s.capacidadeRestante <= 0) {
+        s.ssAtivo = false;
+      } else if (!s.ssAtivo) {
+        s.ssAtivo = true;
+        if (s.ssInicioRajada === null &&
+            (s.capacidadeRestante === s.capacidadeMaxima || s.deadlineAtual <= tick) &&
+            s.inicioCicloAtual < tick) {
+          s.inicioCicloAtual = tick;
+          s.deadlineAtual = tick + s.prazo;
+          eventosGantt.push({ tick: s.deadlineAtual, taskId: s.id, tipo: "DEADLINE" });
+          log(`Sporadic Server '${s.id}' ativado a partir de ocioso: Deadline atualizado para ${s.deadlineAtual}.`);
+        }
+      }
+    }
+  });
+
+  // Regra específica do Polling Server (PSxx): se a fila aperiódica está vazia,
   // o PS descarta sua capacidade restante até o próximo período.
   configSistema.tarefas.forEach(s => {
     if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "PS" &&
@@ -917,6 +1302,7 @@ function avancarTick(renderizar = true) {
 
   configSistema.tarefas.forEach(t => { t.cpuAtual = -1; });
   const servidoresExecutadosNesteTick = new Set();
+  const tarefasExecutadasNesteTick = new Set();
 
   // 6. Aloca tarefas/servidores nas CPUs disponíveis (Req. 1.2 e 2.2)
   for (let cpu = 0; cpu < configSistema.qtdCpus; cpu++) {
@@ -936,6 +1322,7 @@ function avancarTick(renderizar = true) {
     escolhida.cpuAtual = cpu;
     escolhida.ticksExecutadosContinuos++;
     escolhida.sofreuPreempcaoQuantum = false;
+    tarefasExecutadasNesteTick.add(escolhida.id);
 
     if (escolhida.tipoTarefa === "PERIODICA") {
       log(`CPU ${cpu + 1}: Executando Periódica '${escolhida.id}' (Restante: ${escolhida.tempoRestanteCPU}, Deadline: ${escolhida.deadlineAtual}).`);
@@ -1024,6 +1411,7 @@ function avancarTick(renderizar = true) {
       }
 
       // Consome 1 tick de capacidade do Servidor (exceto Background Server que usa tempo livre)
+      // Mantém estado = "EXECUTANDO" enquanto houver capacidade para permitir expiração de quantum no passo 3
       if (escolhida.tipoServidor !== "BS") {
         escolhida.capacidadeRestante--;
 
@@ -1043,17 +1431,39 @@ function avancarTick(renderizar = true) {
             });
             escolhida.ssInicioRajada = null;
             escolhida.ssConsumoAtual = 0;
+            escolhida.ssAtivo = false;
           }
           escolhida.estado = "ESPERANDO_PERIODO";
           escolhida.ticksExecutadosContinuos = 0;
-        } else {
-          escolhida.estado = "PRONTA";
         }
-      } else {
-        escolhida.estado = "PRONTA";
       }
     }
   }
+
+  // 6.1 Tarefas periódicas e servidores que não executaram neste tick voltam para PRONTA e zeram o contador contínuo de quantum
+  configSistema.tarefas.forEach(t => {
+    if ((t.tipoTarefa === "PERIODICA" || t.tipoTarefa === "SERVIDOR") && !tarefasExecutadasNesteTick.has(t.id)) {
+      if (t.estado === "EXECUTANDO") {
+        t.estado = "PRONTA";
+      }
+      t.ticksExecutadosContinuos = 0;
+      t.sofreuPreempcaoQuantum = false;
+    }
+  });
+
+  // 6.2 Polling Server (PSxx) com múltiplos servidores: se outro servidor esvaziou a fila durante o passo 6,
+  // qualquer PS que não executou descarta sua capacidade restante imediatamente.
+  configSistema.tarefas.forEach(s => {
+    if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "PS" &&
+        s.estado !== "SUSPENSA" && s.capacidadeRestante > 0 &&
+        !servidoresExecutadosNesteTick.has(s.id) &&
+        filaAperiodicaGlobal.length === 0) {
+      log(`Polling Server '${s.id}' descartou capacidade restante (${s.capacidadeRestante}) pois a fila aperiódica foi esvaziada por outro servidor.`);
+      s.capacidadeRestante = 0;
+      s.estado = "ESPERANDO_PERIODO";
+      s.ticksExecutadosContinuos = 0;
+    }
+  });
 
   // 7. Para Sporadic Servers (SS) que estavam em rajada ativa e pararam neste tick (preempção ou fila vazia), agenda reposição
   configSistema.tarefas.forEach(s => {
@@ -1102,6 +1512,14 @@ function retrocederTick() {
     }
   });
 
+  const testeRestaurado = executarTesteEscalonabilidade(
+    configSistema.tarefas,
+    configSistema.algoritmo,
+    configSistema.qtdCpus,
+    configSistema.tickAtual
+  );
+  atualizarPainelEscalonabilidade(testeRestaurado);
+
   log(`<<< Retrocedido para o TICK ${configSistema.tickAtual}`);
   if (historicoEstados.length === 0) document.getElementById('btnBack').disabled = true;
 
@@ -1113,12 +1531,7 @@ function retrocederTick() {
 
 function sistemaSemProgressoPossivel() {
   const tarefasReais = configSistema.tarefas.filter(t => t.tipoTarefa !== "SERVIDOR");
-  const pendentes = tarefasReais.filter(t => {
-    if (t.tipoTarefa === "PERIODICA") return t.execucoesConcluidas < 10;
-    if (t.tipoTarefa === "APERIODICA") return t.estado !== "CONCLUIDA";
-    if (t.tipoTarefa === "ESPORADICA") return !(t.estado === "CONCLUIDA" && t.indiceProximaChegada >= t.instantesChegadaAbsolutos.length);
-    return false;
-  });
+  const pendentes = tarefasReais.filter(t => !tarefaEstaConcluida(t));
 
   if (pendentes.length === 0) return false;
 
@@ -1177,13 +1590,7 @@ function executarTudo() {
 function todasTarefasConcluidas() {
   const tarefasReais = configSistema.tarefas.filter(t => t.tipoTarefa !== "SERVIDOR");
   if (tarefasReais.length === 0) return true;
-
-  return tarefasReais.every(t => {
-    if (t.tipoTarefa === "PERIODICA") return t.execucoesConcluidas >= 10;
-    if (t.tipoTarefa === "APERIODICA") return t.estado === "CONCLUIDA";
-    if (t.tipoTarefa === "ESPORADICA") return t.estado === "CONCLUIDA" && t.indiceProximaChegada >= t.instantesChegadaAbsolutos.length;
-    return true;
-  });
+  return tarefasReais.every(t => tarefaEstaConcluida(t));
 }
 
 // ============================================================================
@@ -1266,14 +1673,14 @@ function desenharGantt() {
   }, 0);
 
   const totalTicks = Math.max(configSistema.tickAtual + 2, maxEventoVisivel + 1, 20);
-  const MAX_CANVAS_WIDTH = 16000; // Seguro em Chrome, Firefox, Edge e Safari
+  const MAX_CANVAS_WIDTH = 16000;
   const cellHeight = 42;
   const marginLeft = 120;
   const marginTop = 45;
+  const espacoEntreSecoes = 52;
   const numCpus = configSistema.qtdCpus;
   const larguraDisponivel = MAX_CANVAS_WIDTH - marginLeft - 30;
 
-  // Compacta cellWidth se necessário e usa janela deslizante se ainda exceder o limite seguro
   let cellWidth = 52;
   let tickInicio = 0;
   let ticksExibidos = totalTicks;
@@ -1288,11 +1695,13 @@ function desenharGantt() {
   const tickFim = tickInicio + ticksExibidos;
 
   const alturaTarefas = tarefas.length * cellHeight;
+  const yBaseTarefas = marginTop + alturaTarefas;
+  const yInicioCPUs = yBaseTarefas + espacoEntreSecoes;
   const alturaCPUs = numCpus * cellHeight;
   const marginBottom = 95;
 
   canvas.width = marginLeft + ticksExibidos * cellWidth + 30;
-  canvas.height = marginTop + alturaTarefas + 35 + alturaCPUs + marginBottom;
+  canvas.height = yInicioCPUs + alturaCPUs + marginBottom;
 
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -1304,24 +1713,54 @@ function desenharGantt() {
     ctx.fillText(`Janela: ticks ${tickInicio}–${tickFim} (limite de largura)`, 10, 18);
   }
 
-  // 1. Eixo X (Instantes de Tempo / Ticks)
-  ctx.fillStyle = "#333333";
+  // 1. Eixo X superior, grade vertical e régua replicada na base das tarefas (Req. 2.5)
   ctx.font = "12px Arial";
   ctx.textAlign = "center";
   for (let i = 0; i <= ticksExibidos; i++) {
     const t = tickInicio + i;
     const x = marginLeft + i * cellWidth;
+
+    // Rótulo superior
+    ctx.fillStyle = "#333333";
     ctx.fillText(t.toString(), x, marginTop - 12);
 
+    // Grade vertical na área de tarefas
     ctx.strokeStyle = "#e5e7eb";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, marginTop);
-    ctx.lineTo(x, marginTop + alturaTarefas + 35 + alturaCPUs);
+    ctx.lineTo(x, yBaseTarefas);
+    ctx.stroke();
+
+    // Marca de tick e rótulo na base da área de tarefas (logo abaixo do menor ID)
+    ctx.strokeStyle = "#333333";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x, yBaseTarefas);
+    ctx.lineTo(x, yBaseTarefas + 5);
+    ctx.stroke();
+
+    ctx.fillStyle = "#111827";
+    ctx.fillText(t.toString(), x, yBaseTarefas + 18);
+
+    // Grade vertical na área das CPUs
+    ctx.strokeStyle = "#e5e7eb";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, yInicioCPUs);
+    ctx.lineTo(x, yInicioCPUs + alturaCPUs);
     ctx.stroke();
   }
 
-  // 2. Eixo Y - Tarefas e Servidores (Req. 2.5: menor ID mais próximo do eixo X)
+  // Linha destacada do eixo X na base das tarefas
+  ctx.strokeStyle = "#333333";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(marginLeft, yBaseTarefas);
+  ctx.lineTo(marginLeft + ticksExibidos * cellWidth, yBaseTarefas);
+  ctx.stroke();
+
+  // 2. Eixo Y - Tarefas e Servidores (menor ID na linha inferior, junto ao eixo X)
   const tarefasOrdenadasGantt = [...tarefas].sort((a, b) => compararIds(a.id, b.id));
   const indiceTarefaMap = new Map(tarefasOrdenadasGantt.map((t, idx) => [t.id, idx]));
 
@@ -1343,7 +1782,6 @@ function desenharGantt() {
   });
 
   // 3. Eixo Y - Processadores
-  const yInicioCPUs = marginTop + alturaTarefas + 30;
   ctx.fillStyle = "#555555";
   ctx.font = "bold 11px Arial";
   ctx.textAlign = "left";
@@ -1360,7 +1798,7 @@ function desenharGantt() {
     ctx.strokeRect(marginLeft, yCpu, ticksExibidos * cellWidth, cellHeight);
   }
 
-  // 4. Desenho dos blocos diferenciados por tipo (Req. 2.1 e Req. 4 - Projeto B)
+  // 4. Desenho dos blocos diferenciados por tipo
   const padPill = cellWidth >= 42 ? 5 : 2;
   historicoExecucaoGantt.forEach(item => {
     if (item.tick < tickInicio || item.tick >= tickFim) return;
@@ -1475,7 +1913,7 @@ function desenharGantt() {
     ctx.restore();
   };
 
-  // 5. Desenho dos eventos nos instantes exatos, todos em preto
+  // 5. Desenho dos eventos nos instantes exatos (com símbolo padrão ♦ para sorteio)
   eventosGantt.forEach(ev => {
     if (ev.tick < tickInicio || ev.tick > tickFim) return;
     if (ev.tipo !== "DEADLINE" && ev.tick > configSistema.tickAtual + 1) return;
@@ -1496,11 +1934,11 @@ function desenharGantt() {
     } else if (ev.tipo === "DEADLINE_MISS") {
       desenharSimboloPreto("✕", x, y + cellHeight / 2 + 4, "bold 13px Arial");
     } else if (ev.tipo === "SORTEIO") {
-      desenharSimboloPreto("🎲", x + cellWidth / 2, y + 11, "11px Arial");
+      desenharSimboloPreto("♦", x + cellWidth / 2, y + 11, "bold 12px Arial");
     }
   });
 
-  desenharLegendaGantt(ctx, yInicioCPUs + numCpus * cellHeight + 30);
+  desenharLegendaGantt(ctx, yInicioCPUs + alturaCPUs + 30);
 }
 
 // Legenda completa em preto com padrões visuais do Projeto B (Req. 4)
@@ -1512,7 +1950,6 @@ function desenharLegendaGantt(ctx, yInicio) {
 
   let xCoord = 72;
 
-  // Periódica (bloco sólido neutro)
   ctx.fillStyle = "#d1d5db";
   ctx.fillRect(xCoord, yInicio - 10, 14, 12);
   ctx.strokeStyle = "#000000";
@@ -1522,13 +1959,11 @@ function desenharLegendaGantt(ctx, yInicio) {
   ctx.font = "11px Arial";
   ctx.fillText("Periódica", xCoord + 18, yInicio);
 
-  // Servidor (hachurado diagonal limpo)
   xCoord += 75;
   preencherHachuradoDiagonal(ctx, xCoord, yInicio - 10, 14, 12, "#9ca3af");
   ctx.fillStyle = "#000000";
   ctx.fillText("Servidor", xCoord + 18, yInicio);
 
-  // Aperiódica / Esporádica (borda dupla/espessa preta)
   xCoord += 70;
   ctx.fillStyle = "#e5e7eb";
   ctx.fillRect(xCoord, yInicio - 10, 14, 12);
@@ -1538,7 +1973,6 @@ function desenharLegendaGantt(ctx, yInicio) {
   ctx.fillStyle = "#000000";
   ctx.fillText("Aper/Esp", xCoord + 18, yInicio);
 
-  // Suspensa
   xCoord += 72;
   ctx.fillStyle = "#000000";
   for (let px = xCoord; px < xCoord + 14; px += 4) {
@@ -1548,40 +1982,35 @@ function desenharLegendaGantt(ctx, yInicio) {
   }
   ctx.fillText("Suspensa", xCoord + 18, yInicio);
 
-  // Ingresso
   xCoord += 72;
   ctx.font = "bold 13px Arial";
   ctx.fillText("↑", xCoord, yInicio);
   ctx.font = "11px Arial";
   ctx.fillText("Ingresso", xCoord + 11, yInicio);
 
-  // Deadline
   xCoord += 60;
   ctx.font = "bold 13px Arial";
   ctx.fillText("↓", xCoord, yInicio);
   ctx.font = "11px Arial";
   ctx.fillText("Deadline", xCoord + 11, yInicio);
 
-  // Término
   xCoord += 62;
   ctx.font = "bold 12px Arial";
   ctx.fillText("★", xCoord, yInicio);
   ctx.font = "11px Arial";
   ctx.fillText("Término", xCoord + 13, yInicio);
 
-  // Deadline Miss
   xCoord += 62;
   ctx.font = "bold 12px Arial";
   ctx.fillText("✕", xCoord, yInicio);
   ctx.font = "11px Arial";
   ctx.fillText("Deadline Miss", xCoord + 13, yInicio);
 
-  // Sorteio
   xCoord += 90;
-  ctx.font = "12px Arial";
-  ctx.fillText("🎲", xCoord, yInicio);
+  ctx.font = "bold 12px Arial";
+  ctx.fillText("♦", xCoord, yInicio);
   ctx.font = "11px Arial";
-  ctx.fillText("Sorteio", xCoord + 15, yInicio);
+  ctx.fillText("Sorteio", xCoord + 13, yInicio);
 }
 
 function exportarGanttParaPNG() {
@@ -1622,7 +2051,7 @@ function atualizarCamposGlobaisGUI() {
 
 function aplicarModificacaoGlobal() {
   const novoAlgo = document.getElementById('selectGlobalAlgo').value;
-  const novoQuantum = parseInt(document.getElementById('inputGlobalQuantum').value, 10);
+  const novoQuantum = parseIntEstrito(document.getElementById('inputGlobalQuantum').value);
   const novaPoliticaAp = document.getElementById('selectAperiodicPolicy').value;
 
   if (isNaN(novoQuantum) || novoQuantum < 0) {
@@ -1630,15 +2059,20 @@ function aplicarModificacaoGlobal() {
     return;
   }
 
-  // Reavalia escalonabilidade com o novo algoritmo
-  const teste = executarTesteEscalonabilidade(configSistema.tarefas, novoAlgo, configSistema.qtdCpus);
-  atualizarPainelEscalonabilidade(teste);
+  const teste = executarTesteEscalonabilidade(
+    configSistema.tarefas,
+    novoAlgo,
+    configSistema.qtdCpus,
+    configSistema.tickAtual
+  );
   if (!teste.escalonavel) {
+    log(`MODIFICAÇÃO GLOBAL REJEITADA (Req. 3): ${teste.mensagem}`);
     alert(`Alteração rejeitada pelo Teste de Escalonabilidade (Req. 3): ${teste.mensagem}`);
     return;
   }
 
   salvarSnapshot();
+  atualizarPainelEscalonabilidade(teste);
 
   configSistema.algoritmo = novoAlgo;
   configSistema.quantum = novoQuantum;
@@ -1684,6 +2118,18 @@ function carregarCamposEdicao() {
     ? Math.max(1, task.capacidadeRestante)
     : Math.max(1, task.tempoRestanteCPU);
   document.getElementById('inputDeadlineEdit').value = task.prazo;
+
+  const inputPeriodo = document.getElementById('inputPeriodEdit');
+  if (inputPeriodo) {
+    inputPeriodo.value = task.periodo;
+    inputPeriodo.disabled = (task.tipoTarefa === "APERIODICA");
+  }
+
+  const inputEventos = document.getElementById('inputEventsEdit');
+  if (inputEventos) {
+    inputEventos.value = task.listaEventos || "";
+    inputEventos.disabled = (task.tipoTarefa !== "ESPORADICA");
+  }
 }
 
 function aplicarModificacaoTarefa() {
@@ -1691,44 +2137,189 @@ function aplicarModificacaoTarefa() {
   const task = configSistema.tarefas.find(t => t.id === taskId);
   if (!task) return;
 
-  if (task.estado === "CONCLUIDA") {
+  if (tarefaEstaConcluida(task)) {
     alert(`Modificação inválida: A tarefa '${task.id}' já está concluída.`);
     return;
   }
 
   const novoEstado = document.getElementById('selectStateEdit').value;
-  const novaDuracao = parseInt(document.getElementById('inputDurationEdit').value, 10);
-  const novoPrazo = parseInt(document.getElementById('inputDeadlineEdit').value, 10);
+  const novaDuracao = parseIntEstrito(document.getElementById('inputDurationEdit').value);
+  const novoPrazo = parseIntEstrito(document.getElementById('inputDeadlineEdit').value);
 
   if (isNaN(novaDuracao) || novaDuracao <= 0 || isNaN(novoPrazo) || novoPrazo <= 0) {
-    alert("Erro de Validação: Duração/Capacidade e Prazo devem ser maiores que zero.");
+    alert("Erro de Validação: Duração/Capacidade e Prazo devem ser inteiros maiores que zero.");
+    return;
+  }
+
+  // Validação de período (quando editável)
+  const inputPeriodo = document.getElementById('inputPeriodEdit');
+  let novoPeriodo = task.periodo;
+  if (inputPeriodo && !inputPeriodo.disabled) {
+    novoPeriodo = parseIntEstrito(inputPeriodo.value);
+    if (task.tipoTarefa === "PERIODICA" || task.tipoTarefa === "SERVIDOR") {
+      if (isNaN(novoPeriodo) || novoPeriodo <= 0) {
+        alert("Erro de Validação: Período de tarefa periódica/servidor deve ser um inteiro > 0.");
+        return;
+      }
+    } else if (task.tipoTarefa === "ESPORADICA") {
+      if (isNaN(novoPeriodo) || novoPeriodo >= 0) {
+        alert("Erro de Validação: Período de tarefa esporádica deve ser um inteiro < 0.");
+        return;
+      }
+    }
+  }
+
+  const novoPeriodoMinimo = task.tipoTarefa === "ESPORADICA" ? Math.abs(novoPeriodo) : 0;
+
+  // Validação de lista_eventos (para esporádicas)
+  const inputEventos = document.getElementById('inputEventsEdit');
+  let novaListaEventos = task.listaEventos;
+  let novosInstantesAbsolutos = task.instantesChegadaAbsolutos;
+  let novoIndiceProximaChegada = task.indiceProximaChegada;
+
+  if (task.tipoTarefa === "ESPORADICA") {
+    if (inputEventos && !inputEventos.disabled) {
+      novaListaEventos = inputEventos.value.trim();
+    }
+    try {
+      novosInstantesAbsolutos = parsearEventosEsporadica(novaListaEventos, task.ingresso, novoPeriodoMinimo);
+    } catch (err) {
+      alert(`Erro de Validação na lista_eventos: ${err.message}`);
+      return;
+    }
+
+    const corte = (novoEstado === "PRONTA" || novoEstado === "SUSPENSA")
+      ? configSistema.tickAtual
+      : configSistema.tickAtual - 1;
+    const proxIdx = novosInstantesAbsolutos.findIndex(inst => inst > corte);
+    novoIndiceProximaChegada = proxIdx === -1 ? novosInstantesAbsolutos.length : proxIdx;
+  }
+
+  // Validação de transições de estado inválidas
+  if (task.tipoTarefa === "APERIODICA" && novoEstado === "ESPERANDO_PERIODO") {
+    alert("Transição inválida: Tarefas aperiódicas não possuem período para entrar em ESPERANDO_PERIODO.");
+    return;
+  }
+  if (task.tipoTarefa === "SERVIDOR" && task.tipoServidor === "BS" && novoEstado === "ESPERANDO_PERIODO") {
+    alert("Transição inválida: Background Server (BS) não utiliza recarga periódica.");
+    return;
+  }
+  if (task.tipoTarefa === "ESPORADICA" && novoEstado === "ESPERANDO_PERIODO" &&
+      novoIndiceProximaChegada >= novosInstantesAbsolutos.length) {
+    alert("Transição inválida: Não há próximas ocorrências em lista_eventos para colocar a tarefa esporádica em ESPERANDO_PERIODO.");
+    return;
+  }
+
+  // Ajuste seguro de ciclo, deadline e próximo ingresso conforme a transição
+  const estavaInativa = task.estado === "AGUARDANDO_INGRESSO" || task.estado === "ESPERANDO_PERIODO";
+  const ativacaoForcada = estavaInativa && novoEstado === "PRONTA";
+
+  let novoInicioCiclo = task.inicioCicloAtual;
+  let novoDeadlineAtual = task.deadlineAtual;
+  let novoProximoIngresso = task.proximoIngresso;
+  let novoDeadlinePerdido = task.deadlinePerdidoRegistrado;
+
+  if (ativacaoForcada) {
+    novoInicioCiclo = configSistema.tickAtual;
+    novoDeadlineAtual = configSistema.tickAtual + novoPrazo;
+    novoDeadlinePerdido = false;
+    if (task.tipoTarefa === "PERIODICA") {
+      novoProximoIngresso = configSistema.tickAtual;
+    } else if (task.tipoTarefa === "SERVIDOR" && task.tipoServidor !== "BS") {
+      novoProximoIngresso = configSistema.tickAtual + novoPeriodo;
+    }
+  } else if (novoEstado === "ESPERANDO_PERIODO") {
+    if (task.tipoTarefa === "PERIODICA" || (task.tipoTarefa === "SERVIDOR" && task.tipoServidor !== "BS")) {
+      novoProximoIngresso = Math.max(configSistema.tickAtual + 1, task.inicioCicloAtual + novoPeriodo);
+    }
+  } else if (novoEstado === "PRONTA" || novoEstado === "SUSPENSA") {
+    if (task.estado !== "AGUARDANDO_INGRESSO") {
+      novoDeadlineAtual = task.inicioCicloAtual + novoPrazo;
+      if (task.tipoTarefa === "SERVIDOR" && task.tipoServidor !== "BS") {
+        novoProximoIngresso = task.inicioCicloAtual + novoPeriodo;
+      }
+    }
+  }
+
+  // Valida viabilidade imediata da instância atual antes de aplicar
+  if (task.tipoTarefa !== "SERVIDOR" && novoEstado === "PRONTA") {
+    const janelaRestante = novoDeadlineAtual - configSistema.tickAtual;
+    if (novaDuracao > janelaRestante) {
+      const msg = `NÃO ESCALONÁVEL (Edição Manual): '${task.id}' exigiria ${novaDuracao} tick(s), excedendo a janela restante até o novo deadline (${janelaRestante} tick(s)).`;
+      log(`EDIÇÃO REJEITADA (Req. 3): ${msg}`);
+      alert(msg);
+      return;
+    }
+  }
+
+  const novaCapacidadeMaxima = task.tipoTarefa === "SERVIDOR"
+    ? Math.max(task.capacidadeMaxima, novaDuracao)
+    : task.capacidadeMaxima;
+
+  // Monta conjunto candidato sem mutar a TCB original antes do teste de admissão
+  const conjuntoCandidato = configSistema.tarefas.map(t => {
+    if (t.id !== task.id) return t;
+    return {
+      ...t,
+      estado: novoEstado,
+      periodo: novoPeriodo,
+      periodoMinimo: novoPeriodoMinimo,
+      prazo: novoPrazo,
+      listaEventos: novaListaEventos,
+      instantesChegadaAbsolutos: novosInstantesAbsolutos,
+      indiceProximaChegada: novoIndiceProximaChegada,
+      inicioCicloAtual: novoInicioCiclo,
+      proximoIngresso: novoProximoIngresso,
+      deadlineAtual: novoDeadlineAtual,
+      capacidadeMaxima: novaCapacidadeMaxima,
+      capacidadeRestante: t.tipoTarefa === "SERVIDOR" ? novaDuracao : t.capacidadeRestante,
+      tempoRestanteCPU: t.tipoTarefa === "SERVIDOR" ? t.tempoRestanteCPU : novaDuracao
+    };
+  });
+
+  const teste = executarTesteEscalonabilidade(
+    conjuntoCandidato,
+    configSistema.algoritmo,
+    configSistema.qtdCpus,
+    configSistema.tickAtual
+  );
+
+  if (!teste.escalonavel) {
+    log(`EDIÇÃO REJEITADA (Req. 3): Modificação em '${task.id}' reprovada — ${teste.mensagem}`);
+    alert(`Alteração rejeitada pelo Teste de Escalonabilidade (Req. 3): ${teste.mensagem}`);
     return;
   }
 
   salvarSnapshot();
+  atualizarPainelEscalonabilidade(teste);
 
-  const estadoAntigo = task.estado;
   task.estado = novoEstado;
+  task.periodo = novoPeriodo;
+  task.periodoMinimo = novoPeriodoMinimo;
   task.prazo = novoPrazo;
+  task.listaEventos = novaListaEventos;
+  task.instantesChegadaAbsolutos = novosInstantesAbsolutos;
+  task.indiceProximaChegada = novoIndiceProximaChegada;
+  task.inicioCicloAtual = novoInicioCiclo;
+  task.proximoIngresso = novoProximoIngresso;
+  task.deadlineAtual = novoDeadlineAtual;
+  task.deadlinePerdidoRegistrado = novoDeadlinePerdido;
 
   if (task.tipoTarefa === "SERVIDOR") {
+    task.capacidadeMaxima = novaCapacidadeMaxima;
     task.capacidadeRestante = novaDuracao;
   } else {
     task.tempoRestanteCPU = novaDuracao;
   }
 
-  if (task.estado === "PRONTA" || task.estado === "SUSPENSA") {
-    task.deadlineAtual = task.inicioCicloAtual + novoPrazo;
-    task.deadlinePerdidoRegistrado = configSistema.tickAtual > task.deadlineAtual;
+  if (ativacaoForcada) {
+    eventosGantt.push({ tick: configSistema.tickAtual, taskId: task.id, tipo: "INGRESSO" });
     if (task.tipoServidor !== "BS") {
       eventosGantt.push({ tick: task.deadlineAtual, taskId: task.id, tipo: "DEADLINE" });
     }
   }
 
-  const teste = executarTesteEscalonabilidade(configSistema.tarefas, configSistema.algoritmo, configSistema.qtdCpus);
-  atualizarPainelEscalonabilidade(teste);
-
-  log(`MODIFICAÇÃO MANUAL: '${task.id}' (${estadoAntigo} -> ${task.estado}, Restante=${novaDuracao}, Deadline=${task.deadlineAtual}).`);
+  log(`MODIFICAÇÃO MANUAL em '${task.id}': Estado=${task.estado}, Restante/Cap=${novaDuracao}, Período=${task.periodo}, Prazo=${task.prazo}, DeadlineAtual=${task.deadlineAtual}.`);
   atualizarDropdownTarefas();
   desenharGantt();
 }
@@ -1762,7 +2353,12 @@ function criarNovaTarefaDinamica() {
     const conjuntoCandidato = [...configSistema.tarefas, novaTarefa];
 
     // Executa o teste de escalonabilidade ANTES de incluir a tarefa no sistema (Req. 3)
-    const resultadoTeste = executarTesteEscalonabilidade(conjuntoCandidato, configSistema.algoritmo, configSistema.qtdCpus);
+    const resultadoTeste = executarTesteEscalonabilidade(
+      conjuntoCandidato,
+      configSistema.algoritmo,
+      configSistema.qtdCpus,
+      ingressoAtual
+    );
     atualizarPainelEscalonabilidade(resultadoTeste);
 
     if (!resultadoTeste.escalonavel) {
@@ -1772,16 +2368,21 @@ function criarNovaTarefaDinamica() {
     }
 
     salvarSnapshot();
-    configSistema.tarefas.push(novaTarefa);
-    configSistema.tarefas.sort((a, b) => compararIds(b.id, a.id));
 
-    // Registra eventos iniciais no tick de criação
+    // Ativa imediatamente tarefas não-esporádicas no tick de criação para evitar duplicação de eventos em avancarTick
     if (novaTarefa.tipoTarefa !== "ESPORADICA") {
+      novaTarefa.estado = "PRONTA";
+      if (novaTarefa.tipoTarefa === "SERVIDOR") {
+        novaTarefa.proximoIngresso = ingressoAtual + novaTarefa.periodo;
+      }
       eventosGantt.push({ tick: ingressoAtual, taskId: novaTarefa.id, tipo: "INGRESSO" });
       if (novaTarefa.tipoServidor !== "BS") {
         eventosGantt.push({ tick: novaTarefa.deadlineAtual, taskId: novaTarefa.id, tipo: "DEADLINE" });
       }
     }
+
+    configSistema.tarefas.push(novaTarefa);
+    configSistema.tarefas.sort((a, b) => compararIds(b.id, a.id));
 
     log(`NOVA TAREFA ADMITIDA (tick ${ingressoAtual}): '${novaTarefa.id}' [${novaTarefa.tipoTarefa}] aprovada no Teste de Escalonabilidade!`);
     document.getElementById('newTaskId').value = "";

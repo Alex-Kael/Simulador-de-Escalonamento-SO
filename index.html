@@ -34,6 +34,7 @@
     <h3>1. Configuração do Sistema e Controles</h3>
     <div style="margin-bottom: 10px;">
       <input type="file" id="fileInput" accept=".txt">
+      <span id="fileNameDisplay" style="margin-left: 8px; font-weight: 600;">Cenário padrão</span>
       <small style="margin-left: 10px; color: #555;">(Carregue um arquivo .txt com tarefas periódicas, aperiódicas, esporádicas e servidores BS/PS/DS/SS)</small>
     </div>
     <hr>
@@ -108,9 +109,13 @@
       <label>Duração / Capacidade Restante:
         <input type="number" id="inputDurationEdit" min="1" style="width: 55px;">
       </label>
+      <label for="inputPeriodEdit">Período:</label>
+        <input type="number" id="inputPeriodEdit">
       <label>Prazo (Deadline):
         <input type="number" id="inputDeadlineEdit" min="1" style="width: 55px;">
       </label>
+      <label for="inputEventsEdit">Lista de Eventos (esporádica):</label>
+        <input type="text" id="inputEventsEdit" placeholder="ex.: 0, 7, 15">
       <button class="btn" id="btnApplyEdit" style="background: #28a745;">Aplicar na Tarefa</button>
     </div>
 
