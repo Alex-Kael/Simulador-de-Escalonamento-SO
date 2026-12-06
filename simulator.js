@@ -1,22 +1,17 @@
-// ============================================================================
-// PARTE 1: ESTRUTURA DE DADOS (TCB), CLASSIFICAÇÃO DE TIPOS E ESCALONADORES
-// ============================================================================
-
-// Identifica se o ID segue o padrão de servidor do Projeto B (Req. 2):
-// BSxx (Background), PSxx (Polling), DSxx (Deferrable), SSxx (Sporadic)
+// Identifica o prefixo de servidor a partir do ID: BS (Background), PS (Polling), DS (Deferrable) ou SS (Sporadic)
 function detectarTipoServidor(id) {
   const match = String(id).trim().match(/^(BS|PS|DS|SS)\d+$/i);
   return match ? match[1].toUpperCase() : null;
 }
 
-// Validação estrita de inteiros (rejeita "10abc", "3.5", espaços vazios, etc.)
+// Converte um valor para inteiro apenas se a string representar estritamente um número inteiro
 function parseIntEstrito(valor) {
   const str = String(valor ?? "").trim();
   if (!/^-?\d+$/.test(str)) return NaN;
   return parseInt(str, 10);
 }
 
-// Interpreta e valida a lista de ocorrências de uma tarefa esporádica (Req. 1.3 - Projeto B)
+// Interpreta e valida a lista de instantes de chegada de uma tarefa esporádica, respeitando o período mínimo
 function parsearEventosEsporadica(listaEventosStr, ingressoBase, periodoMinimo) {
   if (!listaEventosStr || listaEventosStr.trim().length === 0) {
     throw new Error("Tarefa esporádica (período < 0) deve informar os instantes em 'lista_eventos' (ex.: 0, 10, 22).");
@@ -27,6 +22,7 @@ function parsearEventosEsporadica(listaEventosStr, ingressoBase, periodoMinimo) 
     throw new Error("Lista de eventos da tarefa esporádica está vazia.");
   }
 
+  // Valida cada instante usando conversão estrita de inteiros
   const valores = partes.map(p => {
     const val = parseIntEstrito(p);
     if (isNaN(val) || val < 0) {
@@ -35,6 +31,7 @@ function parsearEventosEsporadica(listaEventosStr, ingressoBase, periodoMinimo) 
     return val;
   });
 
+  // Garante ordem crescente e espaçamento mínimo entre ocorrências consecutivas
   for (let i = 1; i < valores.length; i++) {
     if (valores[i] < valores[i - 1]) {
       throw new Error(`Os instantes em lista_eventos (${listaEventosStr}) devem estar em ordem crescente.`);
@@ -47,24 +44,24 @@ function parsearEventosEsporadica(listaEventosStr, ingressoBase, periodoMinimo) 
     }
   }
 
-  // Se ingressoBase > 0 e a primeira ocorrência já é >= ingressoBase, os instantes já são absolutos
-  // (evita somar ingressoBase duas vezes, como em esp02: ingresso=7 e lista="7,10,13,...")
+  // Se ingressoBase > 0 e a primeira ocorrência já é >= ingressoBase, os instantes já são absolutos (evita somar ingressoBase duas vezes)
   const jaSaoAbsolutos = ingressoBase > 0 && valores[0] >= ingressoBase;
   return jaSaoAbsolutos ? valores : valores.map(rel => ingressoBase + rel);
 }
 
-// Classe Task Control Block (TCB) - Requisito 1.3 (Parte A) e Requisitos 1.2, 1.3, 2 (Parte B)
+// Representa o Task Control Block (TCB) de tarefas periódicas, aperiódicas, esporádicas e servidores
 class TCB {
+  // Inicializa os atributos de controle, classificação de tipo e estado inicial da tarefa ou servidor
   constructor(id, cor, ingresso, duracao, periodo, prazo, listaEventos) {
     this.id = String(id).trim();
     this.cor = cor.startsWith('#') ? cor : `#${cor}`;
     this.ingresso = parseInt(ingresso, 10);
     this.duracao = parseInt(duracao, 10);
-    this.periodo = parseInt(periodo, 10); // >0: periódica/servidor | 0: aperiódica (Req. 1.2) | <0: esporádica (Req. 1.3)
+    this.periodo = parseInt(periodo, 10); // >0: periódica/servidor | 0: aperiódica | <0: esporádica
     this.prazo = parseInt(prazo, 10);
     this.listaEventos = listaEventos || "";
 
-    // Classificação do tipo de tarefa conforme Projeto B
+    // Classifica o tipo da tarefa com base no período e no padrão do ID
     this.tipoServidor = (this.periodo > 0) ? detectarTipoServidor(this.id) : null;
     if (this.tipoServidor) {
       this.tipoTarefa = "SERVIDOR";
@@ -76,7 +73,7 @@ class TCB {
       this.tipoTarefa = "PERIODICA";
     }
 
-    // Controle específico para Tarefas Esporádicas (Req. 1.3)
+    // Controle específico para tarefas esporádicas
     this.periodoMinimo = (this.tipoTarefa === "ESPORADICA") ? Math.abs(this.periodo) : 0;
     this.instantesChegadaAbsolutos = (this.tipoTarefa === "ESPORADICA")
       ? parsearEventosEsporadica(this.listaEventos, this.ingresso, this.periodoMinimo)
@@ -84,15 +81,15 @@ class TCB {
     this.indiceProximaChegada = 0;
     this.filaInstanciasEsporadica = [];
 
-    // Controle específico para Servidores (Req. 2 e 2.1: BS, PS, DS, SS)
+    // Controle específico para servidores (capacidade e reposições do Sporadic Server)
     this.capacidadeMaxima = (this.tipoTarefa === "SERVIDOR") ? this.duracao : 0;
     this.capacidadeRestante = (this.tipoTarefa === "SERVIDOR") ? this.duracao : 0;
-    this.ssReposicoesPendentes = []; // Usado pelo Sporadic Server (SSxx): [{ tickReposicao, quantidade }]
-    this.ssInicioRajada = null;      // Tick em que a rajada ativa do SSxx começou
-    this.ssConsumoAtual = 0;         // Capacidade consumida na rajada ativa do SSxx
-    this.ssAtivo = false;            // Indica se o SSxx está ativo atendendo/aguardando fila aperiódica
+    this.ssReposicoesPendentes = []; // [{ tickReposicao, quantidade }]
+    this.ssInicioRajada = null;      // Tick em que a rajada ativa do SS começou
+    this.ssConsumoAtual = 0;         // Capacidade consumida na rajada ativa do SS
+    this.ssAtivo = false;            // Indica se o SS está ativo atendendo/aguardando fila aperiódica
 
-    // Estado inicial da tarefa/servidor
+    // Define o estado inicial conforme o tipo e o instante de ingresso
     if (this.tipoTarefa === "ESPORADICA") {
       this.estado = "AGUARDANDO_INGRESSO";
     } else {
@@ -101,7 +98,7 @@ class TCB {
 
     this.tempoRestanteCPU = this.duracao;
     this.inicioCicloAtual = this.ingresso;
-    // Corrige recarga indevida de servidores PS/DS no Tick 1 quando ingresso === 0
+    // Evita recarga indevida de servidores no Tick 1 quando ingresso === 0
     this.proximoIngresso = (this.tipoTarefa === "SERVIDOR" && this.ingresso === 0)
       ? this.periodo
       : this.ingresso;
@@ -116,7 +113,7 @@ class TCB {
   }
 }
 
-// Verifica se uma tarefa já concluiu todas as suas execuções (não consome mais banda)
+// Verifica se uma tarefa já concluiu todas as suas execuções previstas ou foi rejeitada
 function tarefaEstaConcluida(t) {
   if (t.tipoTarefa === "PERIODICA") {
     return t.estado === "CONCLUIDA" || t.execucoesConcluidas >= 10;
@@ -131,7 +128,7 @@ function tarefaEstaConcluida(t) {
   return false;
 }
 
-// Ordenação natural para IDs em string (ex.: "2" < "10" e "T2" < "T10"), case-insensitive (Req. 2.5 e 3.3.2)
+// Realiza ordenação natural e case-insensitive para IDs em string (ex.: "T2" < "T10")
 function compararIds(idA, idB) {
   return String(idA).localeCompare(String(idB), undefined, {
     numeric: true,
@@ -139,15 +136,18 @@ function compararIds(idA, idB) {
   });
 }
 
-// Escalonadores principais (RM e EDF) com comparação e teste de escalonabilidade encapsulados (Req. 4.2)
+// Estratégias de escalonamento (RM e EDF) com função de prioridade e teste de escalonabilidade
 const Escalonadores = {
   RM: {
     nome: "Rate Monotonic",
+    // Prioriza a tarefa de menor período
     comparar: (a, b) => a.periodo - b.periodo,
+    // Executa o teste de escalonabilidade para RM em 1 CPU (Liu & Layland / RTA) ou múltiplas CPUs (RTA Global)
     testarEscalonabilidade({ escalonaveis, qtdCpus, uTotalSistema, prazoMenorQuePeriodo, detalhes }) {
       const nTarefasEscalona = escalonaveis.length;
 
       if (qtdCpus === 1) {
+        // Critério suficiente de Liu & Layland para 1 CPU
         const limiteLL = nTarefasEscalona * (Math.pow(2, 1 / nTarefasEscalona) - 1);
         if (!prazoMenorQuePeriodo && uTotalSistema <= limiteLL + 1e-9) {
           return {
@@ -158,6 +158,7 @@ const Escalonadores = {
           };
         }
 
+        // Teste exato por Análise de Tempo de Resposta (RTA)
         const ordenadasRM = [...escalonaveis].sort((a, b) => a.t - b.t);
         let rtaPassou = true;
         for (let i = 0; i < ordenadasRM.length; i++) {
@@ -269,7 +270,9 @@ const Escalonadores = {
 
   EDF: {
     nome: "Earliest Deadline First",
+    // Prioriza a tarefa com menor deadline absoluto atual
     comparar: (a, b) => a.deadlineAtual - b.deadlineAtual,
+    // Executa o teste de escalonabilidade para EDF em 1 CPU (Liu & Layland / Densidade / DBF) ou múltiplas CPUs (GFB / Baker / BCL)
     testarEscalonabilidade({
       escalonaveis,
       qtdCpus,
@@ -298,6 +301,7 @@ const Escalonadores = {
           };
         }
 
+        // Teste exato por Função de Demanda de Processador (DBF) quando D < T
         if (uTotalSistema < 1.0 - 1e-9) {
           const numerador = escalonaveis.reduce((acc, tk) => acc + Math.max(0, tk.t - tk.d) * tk.u, 0);
           const lMax = Math.min(50000, Math.ceil(numerador / (1 - uTotalSistema)));
@@ -341,7 +345,7 @@ const Escalonadores = {
         };
       }
 
-      // Multiprocessador Global EDF (m > 1)
+      // Multiprocessador Global EDF (m > 1): critérios GFB, Densidade Baker/GFB e teste BCL
       const limiteGFB = qtdCpus - (qtdCpus - 1) * maxUtilIndividual;
       if (!prazoMenorQuePeriodo && uTotalSistema <= limiteGFB + 1e-9) {
         return {
@@ -362,6 +366,7 @@ const Escalonadores = {
         };
       }
 
+      // Teste BCL (Bertogna, Cirinei & Lipari) para EDF global
       let bclPassou = true;
       for (let k = 0; k < escalonaveis.length; k++) {
         const tk = escalonaveis[k];
@@ -403,10 +408,11 @@ const Escalonadores = {
   }
 };
 
-// Políticas internas da Fila Global de Tarefas Aperiódicas/Esporádicas (Req. 2.2 - Projeto B)
+// Políticas de ordenação da fila global de tarefas aperiódicas e esporádicas
 const PoliticasAperiodicas = {
   FIFO: {
     nome: "FIFO (Ordem de Chegada)",
+    // Ordena pelo instante de chegada do ciclo atual, desempatando pelo ID
     comparar: (a, b) => {
       if (a.inicioCicloAtual !== b.inicioCicloAtual) return a.inicioCicloAtual - b.inicioCicloAtual;
       return compararIds(a.id, b.id);
@@ -414,6 +420,7 @@ const PoliticasAperiodicas = {
   },
   EDF: {
     nome: "EDF (Menor Deadline)",
+    // Ordena pelo menor deadline atual, desempatando pela ordem de chegada
     comparar: (a, b) => {
       if (a.deadlineAtual !== b.deadlineAtual) return a.deadlineAtual - b.deadlineAtual;
       return a.inicioCicloAtual - b.inicioCicloAtual;
@@ -421,6 +428,7 @@ const PoliticasAperiodicas = {
   },
   SJF: {
     nome: "SJF (Menor Duração)",
+    // Ordena pelo menor tempo restante de CPU, desempatando pela ordem de chegada
     comparar: (a, b) => {
       if (a.tempoRestanteCPU !== b.tempoRestanteCPU) return a.tempoRestanteCPU - b.tempoRestanteCPU;
       return a.inicioCicloAtual - b.inicioCicloAtual;
@@ -428,7 +436,7 @@ const PoliticasAperiodicas = {
   }
 };
 
-// Configuração global e históricos da simulação
+// Estado global da simulação e históricos para visualização e retrocesso
 let configSistema = {
   algoritmo: "RM",
   quantum: 2,
@@ -443,12 +451,7 @@ let historicoEstados = [];
 let historicoExecucaoGantt = [];
 let eventosGantt = [];
 
-// ============================================================================
-// PARTE 2: TESTE DE ESCALONABILIDADE PRÉ-ADMISSÃO (REQUISITO 3 - PROJETO B)
-// ============================================================================
-
-// Avalia matematicamente tarefas periódicas, servidores, aperiódicas e esporádicas
-// ANTES de qualquer tarefa ou modificação ser aceita na simulação (Requisito 3).
+// Avalia matematicamente a escalonabilidade de tarefas periódicas, servidores, aperiódicas e esporádicas
 function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtual = 0) {
   const tarefasAtivas = listaTarefas.filter(t => !tarefaEstaConcluida(t));
   const qtdConcluidas = listaTarefas.length - tarefasAtivas.length;
@@ -478,7 +481,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
 
   const escalonaveis = [];
 
-  // 1. Utilização e densidade das tarefas periódicas ativas
+  // Calcula utilização e densidade das tarefas periódicas ativas
   periodicas.forEach(t => {
     const cEfetivo = Math.max(t.duracao, t.tempoRestanteCPU || 0);
     const u = cEfetivo / t.periodo;
@@ -499,7 +502,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     detalhes.push(`Periódica ${t.id}: U = ${cEfetivo}/${t.periodo} = ${(u * 100).toFixed(1)}% (D=${t.prazo})`);
   });
 
-  // 2. Utilização e largura de banda dos servidores ativos
+  // Calcula utilização e largura de banda dos servidores foreground ativos
   servidoresFg.forEach(s => {
     const cCarga = Math.max(s.duracao, s.capacidadeRestante || 0);
     const uCarga = cCarga / s.periodo;
@@ -526,7 +529,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     detalhes.push(`Servidor ${s.id} (BS - Background): usa folga ociosa das CPUs (máx. 100%/servidor)`);
   });
 
-  // 3. Carga das tarefas esporádicas e aperiódicas ativas
+  // Calcula carga teórica das tarefas esporádicas ativas
   let erroEsporadicaIndividual = null;
   esporadicas.forEach(e => {
     const cEfetivo = Math.max(e.duracao, e.tempoRestanteCPU || 0);
@@ -541,6 +544,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     detalhes.push(`Esporádica ${e.id}: U_max = ${cEfetivo}/${e.periodoMinimo} = ${(u * 100).toFixed(1)}%, Δ = ${(d * 100).toFixed(1)}% (${e.instantesChegadaAbsolutos.length} ocorrências)`);
   });
 
+  // Avalia janela disponível das tarefas aperiódicas (já admitidas e agendadas)
   const aperiodicasAdmitidas = [];
   let erroAperiodicaIndividual = null;
   aperiodicas.forEach(a => {
@@ -570,7 +574,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
   const totalServidores = servidoresFg.length + servidoresBg.length;
   const nTarefasEscalona = escalonaveis.length;
 
-  // Verificação 1: Existência de servidor se houver tarefas aperiódicas ou esporádicas ativas (Req. 1.1)
+  // Exige pelo menos um servidor configurado se houver aperiódicas ou esporádicas ativas
   if ((aperiodicas.length > 0 || esporadicas.length > 0) && totalServidores === 0) {
     return {
       escalonavel: false,
@@ -580,7 +584,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     };
   }
 
-  // Verificação 2: Viabilidade individual (nenhuma tarefa/servidor pode exigir > 100% de 1 CPU)
+  // Verifica viabilidade individual (nenhuma tarefa/servidor pode exigir > 100% de 1 CPU)
   if (maxDensidadeIndividual > 1.0 + 1e-9) {
     return {
       escalonavel: false,
@@ -596,7 +600,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     return { escalonavel: false, nivel: "fail", mensagem: erroAperiodicaIndividual, detalhes };
   }
 
-  // Verificação 3: Condição necessária de capacidade total nas CPUs (U_total <= qtdCpus)
+  // Condição necessária de capacidade total nas CPUs (U_total <= qtdCpus)
   if (uTotalSistema > qtdCpus + 1e-9) {
     return {
       escalonavel: false,
@@ -606,13 +610,12 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     };
   }
 
-  // Cálculo da banda efetiva disponível nos servidores (incluindo folga ociosa se houver Background Server)
+  // Calcula banda efetiva disponível nos servidores (incluindo folga ociosa para Background Server)
   const folgaOciosa = Math.max(0, qtdCpus - uTotalSistema);
   const bandaBgDisponivel = servidoresBg.length > 0 ? Math.min(servidoresBg.length, folgaOciosa) : 0;
   const bandaTotalServidores = Math.min(qtdCpus, uServidoresFgBanda + bandaBgDisponivel);
 
-  // Verificação 4 (Aviso informativo): pior caso teórico das esporádicas vs banda dos servidores.
-  // Não bloqueia o carregamento — cada ocorrência passa pelo teste de admissão dinâmico na chegada.
+  // Emite aviso se o pior caso teórico das esporádicas exceder a banda dos servidores (validação final ocorre na chegada)
   if (esporadicas.length > 0) {
     if (uEsporadicas > bandaTotalServidores + 1e-9) {
       temAviso = true;
@@ -627,7 +630,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     }
   }
 
-  // Verificação 5: Para aperiódicas já admitidas na fila, verifica disponibilidade de banda
+  // Verifica se há banda disponível para aperiódicas já admitidas
   if (aperiodicasAdmitidas.length > 0 && bandaTotalServidores <= 1e-9) {
     return {
       escalonavel: false,
@@ -637,7 +640,6 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     };
   }
 
-  // Se não há tarefas periódicas nem servidores foreground ativos, sistema já foi validado acima
   if (nTarefasEscalona === 0) {
     return {
       escalonavel: true,
@@ -647,7 +649,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
     };
   }
 
-  // Verificação 6: Critério específico delegado ao escalonador registrado (Req. 4.2)
+  // Delega o critério específico ao escalonador selecionado
   const escalonador = Escalonadores[algoritmo];
   if (!escalonador || typeof escalonador.testarEscalonabilidade !== "function") {
     return {
@@ -680,6 +682,7 @@ function executarTesteEscalonabilidade(listaTarefas, algoritmo, qtdCpus, tickAtu
   return resultadoBase;
 }
 
+// Atualiza o painel HTML que exibe o resultado e os detalhes do teste de escalonabilidade
 function atualizarPainelEscalonabilidade(resultado) {
   const box = document.getElementById('schedulabilityOutput');
   if (!box) return;
@@ -687,6 +690,7 @@ function atualizarPainelEscalonabilidade(resultado) {
   box.innerHTML = `<strong>${resultado.mensagem}</strong><br><small>${resultado.detalhes.join(" &nbsp;|&nbsp; ")}</small>`;
 }
 
+// Testa dinamicamente na chegada se os servidores ativos possuem capacidade suficiente para admitir uma instância aperiódica ou esporádica
 function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, qtdCpus) {
   const servidoresAtivos = tarefasSistema.filter(
     t => t.tipoTarefa === "SERVIDOR" && t.estado !== "SUSPENSA"
@@ -703,7 +707,7 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
   const dRel = dAbs - tempoAtual;
   const computacao = instancia.duracao;
 
-  // Regra física básica + item 2.2 (1 servidor atende a tarefa por vez)
+  // Regra física básica: uma instância é atendida por no máximo 1 servidor por vez
   if (dRel <= 0 || computacao > dRel) {
     return {
       aceita: false,
@@ -711,7 +715,7 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
     };
   }
 
-  // Calcula utilização da base (periódicas + servidores foreground) para estimar folga do BS
+  // Calcula utilização da base (periódicas + servidores foreground) para estimar folga do Background Server
   let uBase = 0;
   tarefasSistema.forEach(t => {
     if (tarefaEstaConcluida(t) || t.estado === "SUSPENSA") return;
@@ -723,7 +727,7 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
   });
   const folgaOciosa = Math.max(0, qtdCpus - uBase);
 
-  // 1. Demanda já comprometida na fila dos servidores com deadline <= dAbs + nova instância
+  // Soma a demanda já comprometida na fila dos servidores com deadline <= dAbs mais a nova instância
   let demanda = computacao;
   tarefasSistema.forEach(job => {
     if (job.tipoTarefa !== "APERIODICA" && job.tipoTarefa !== "ESPORADICA") return;
@@ -740,10 +744,9 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
     }
   });
 
-  // 2. Capacidade efetiva dos servidores na janela [tempoAtual, dAbs)
+  // Calcula a capacidade efetiva projetada de cada servidor na janela [tempoAtual, dAbs)
   let capacidadeDisponivel = 0;
   for (const srv of servidoresAtivos) {
-    // Se o servidor ainda não ingressou antes do deadline, não pode ajudar esta instância
     if (srv.ingresso >= dAbs) continue;
 
     const janelaSrv = dAbs - Math.max(tempoAtual, srv.ingresso);
@@ -756,7 +759,6 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
       let proxRecarga;
 
       if (tempoAtual < srv.ingresso) {
-        // Primeira ativação ocorrerá exatamente no offset (srv.ingresso)
         proxRecarga = srv.ingresso;
       } else {
         capSrv += Math.min(srv.capacidadeRestante, janelaSrv);
@@ -781,12 +783,14 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
       } else {
         capSrv += Math.min(srv.capacidadeRestante, janelaSrv);
 
+        // Considera reposições já agendadas que ocorrerão antes do deadline
         srv.ssReposicoesPendentes.forEach(r => {
           if (r.tickReposicao < dAbs) {
             capSrv += Math.min(r.quantidade, dAbs - r.tickReposicao);
           }
         });
 
+        // Considera reposição futura referente à rajada ainda em andamento
         if (srv.ssConsumoAtual > 0 && srv.ssInicioRajada !== null) {
           const tickRepAtual = srv.ssInicioRajada + srv.periodo;
           if (tickRepAtual < dAbs) {
@@ -799,7 +803,7 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
     }
   }
 
-  // Limite físico de execução simultânea das CPUs no intervalo
+  // Limita a capacidade pela execução física máxima das CPUs no intervalo
   capacidadeDisponivel = Math.min(capacidadeDisponivel, qtdCpus * dRel);
 
   if (demanda <= capacidadeDisponivel + 1e-9) {
@@ -815,15 +819,13 @@ function testarAdmissaoDinamicaServidor(instancia, tempoAtual, tarefasSistema, q
   };
 }
 
-// ============================================================================
-// PARTE 3: INICIALIZAÇÃO, PARSER DO ARQUIVO E ATIVAÇÕES INICIAIS
-// ============================================================================
-
+// Inicializa o cenário padrão e os listeners da interface quando o DOM termina de carregar
 window.addEventListener('DOMContentLoaded', () => {
   carregarCenarioPadrao();
   conectarEventos();
 });
 
+// Registra os eventos iniciais de ingresso e deadline no tick 0 para tarefas periódicas e servidores
 function registrarEventosIniciaisTickZero(tarefas) {
   tarefas.forEach(t => {
     if (t.tipoTarefa === "PERIODICA" && t.ingresso === 0) {
@@ -835,16 +837,17 @@ function registrarEventosIniciaisTickZero(tarefas) {
         eventosGantt.push({ tick: t.deadlineAtual, taskId: t.id, tipo: "DEADLINE" });
       }
     }
-    // Aperiódicas e esporádicas entram via teste de admissão dinâmico em avancarTick (inclusive quando ingresso === 0)
+    // Aperiódicas e esporádicas entram via teste de admissão dinâmico em avancarTick
   });
 }
 
+// Atualiza o texto do elemento de interface que mostra o nome do arquivo de configuração carregado
 function atualizarNomeArquivoExibido(nome) {
   const el = document.getElementById('fileNameDisplay');
   if (el) el.textContent = nome;
 }
 
-// Carrega valores padrão demonstrando Projeto B (Periódicas + Deferrable Server + Aperiódica + Esporádica)
+// Carrega o cenário padrão de demonstração com tarefas periódicas, servidor, aperiódica e esporádica
 function carregarCenarioPadrao() {
   ultimoConteudoTexto = null;
   configSistema.algoritmo = "RM";
@@ -864,6 +867,7 @@ function carregarCenarioPadrao() {
     new TCB("Esp01", "DC2626", "1", "1", "-7", "5", "0, 7, 15")
   ];
 
+  // Valida escalonabilidade inicial e atualiza o painel
   const teste = executarTesteEscalonabilidade(tarefasIniciais, configSistema.algoritmo, configSistema.qtdCpus, 0);
   atualizarPainelEscalonabilidade(teste);
 
@@ -882,6 +886,7 @@ function carregarCenarioPadrao() {
   desenharGantt();
 }
 
+// Reinicia a simulação para o estado inicial do último arquivo carregado ou do cenário padrão
 function reiniciarSimulacao() {
   if (ultimoConteudoTexto) {
     parseConfigFile(ultimoConteudoTexto);
@@ -900,6 +905,7 @@ function reiniciarSimulacao() {
   desenharGantt();
 }
 
+// Conecta os botões e controles da interface aos seus respectivos manipuladores de eventos
 function conectarEventos() {
   document.getElementById('fileInput').addEventListener('change', carregarArquivoConfig);
   document.getElementById('btnStep').addEventListener('click', () => avancarTick(true));
@@ -913,11 +919,13 @@ function conectarEventos() {
   document.getElementById('selectTaskEdit').addEventListener('change', carregarCamposEdicao);
 }
 
+// Lê o arquivo de configuração selecionado pelo usuário e aplica seu conteúdo à simulação
 function carregarArquivoConfig(e) {
   const file = e.target.files[0];
   if (!file) return;
 
   const reader = new FileReader();
+  // Processa o texto assim que a leitura assíncrona do arquivo é concluída
   reader.onload = function(evt) {
     try {
       const conteudo = evt.target.result;
@@ -943,7 +951,7 @@ function carregarArquivoConfig(e) {
   e.target.value = "";
 }
 
-// Interpreta e valida o arquivo texto conforme Parte A (Req. 3.3) e Parte B (Req. 1, 2 e 3)
+// Faz o parsing e a validação do arquivo texto de configuração e executa a admissão incremental das tarefas
 function parseConfigFile(conteudoTexto) {
   const linhas = conteudoTexto.split(/\r?\n/);
   const linhasValidas = [];
@@ -958,6 +966,7 @@ function parseConfigFile(conteudoTexto) {
     throw new Error("O arquivo deve conter pelo menos 2 linhas: parâmetros do sistema e uma tarefa.");
   }
 
+  // Lê e valida os parâmetros globais da primeira linha
   const pGlobal = linhasValidas[0].split(';');
   if (pGlobal.length < 3) {
     throw new Error("Linha 1 inválida. Formato esperado: algoritmo; quantum; qtde_cpus");
@@ -981,6 +990,7 @@ function parseConfigFile(conteudoTexto) {
   const idsRegistrados = new Set();
   const coresRegistradas = new Set();
 
+  // Lê e valida cada tarefa/servidor a partir da segunda linha
   for (let i = 1; i < linhasValidas.length; i++) {
     const pTask = linhasValidas[i].split(';');
     if (pTask.length < 6) {
@@ -1034,8 +1044,7 @@ function parseConfigFile(conteudoTexto) {
     tarefasLidas.push(task);
   }
 
-  // Admissão incremental da base (periódicas e servidores) na ordem do arquivo, sem abortar o arquivo.
-  // Aperiódicas e esporádicas entram apenas como eventos agendados para validação na chegada (Req. 3).
+  // Admissão incremental de periódicas e servidores na ordem do arquivo; aperiódicas e esporádicas são agendadas para teste na chegada
   const baseAceita = [];
   const tarefasAceitas = [];
   const logAdmissao = [];
@@ -1052,7 +1061,7 @@ function parseConfigFile(conteudoTexto) {
         logAdmissao.push(`REJEITADA (${t.tipoTarefa}): '${t.id}' — ${res.mensagem}`);
       }
     } else {
-      // Garante que não entre na fila de prontas em t=0 antes de passar pelo teste de admissão dinâmico
+      // Mantém aguardando ingresso para passar pelo teste de admissão dinâmico no tick de chegada
       t.estado = "AGUARDANDO_INGRESSO";
       tarefasAceitas.push(t);
       const detalheChegada = t.tipoTarefa === "ESPORADICA"
@@ -1083,22 +1092,18 @@ function parseConfigFile(conteudoTexto) {
   registrarEventosIniciaisTickZero(configSistema.tarefas);
 }
 
-// ============================================================================
-// PARTE 4: COMPARAÇÃO DETERMINÍSTICA, DESEMPATE (REQ. 4.3) E FILA DE SERVIDORES
-// ============================================================================
-
-// Compara duas tarefas elegíveis para a CPU (Periódicas e Servidores) usando critérios determinísticos
+// Compara duas tarefas elegíveis para a CPU usando a prioridade do algoritmo e os critérios determinísticos de desempate
 function compararDeterministico(a, b, tarefasExecutandoAnterior, cpuAtual) {
-  // Background Server (BSxx) possui sempre a menor prioridade (executa apenas quando CPUs estariam ociosas - Req. 2)
+  // Background Server possui sempre a menor prioridade (executa apenas em ociosidade)
   const aIsBg = a.tipoServidor === "BS";
   const bIsBg = b.tipoServidor === "BS";
   if (aIsBg !== bIsBg) return aIsBg ? 1 : -1;
 
-  // 0. Critério principal do algoritmo selecionado (RM: menor período; EDF: menor deadlineAtual)
+  // Critério principal do escalonador ativo (RM: menor período; EDF: menor deadlineAtual)
   const compBase = Escalonadores[configSistema.algoritmo].comparar(a, b);
   if (compBase !== 0) return compBase;
 
-  // 1. Critério 1 (Req. 4.3): tarefa que estava executando imediatamente antes (evita troca de contexto)
+  // Desempate 1: prioriza quem já estava executando no tick anterior (evita troca de contexto)
   const aEstavaNaCpuAtual = !a.sofreuPreempcaoQuantum && tarefasExecutandoAnterior[cpuAtual]?.id === a.id;
   const bEstavaNaCpuAtual = !b.sofreuPreempcaoQuantum && tarefasExecutandoAnterior[cpuAtual]?.id === b.id;
   if (aEstavaNaCpuAtual !== bEstavaNaCpuAtual) return aEstavaNaCpuAtual ? -1 : 1;
@@ -1107,19 +1112,19 @@ function compararDeterministico(a, b, tarefasExecutandoAnterior, cpuAtual) {
   const bEstavaEmAlgumaCpu = !b.sofreuPreempcaoQuantum && tarefasExecutandoAnterior.some(t => t?.id === b.id);
   if (aEstavaEmAlgumaCpu !== bEstavaEmAlgumaCpu) return aEstavaEmAlgumaCpu ? -1 : 1;
 
-  // 2. Critério 2 (Req. 4.3): prazo da tarefa
+  // Desempate 2: menor prazo
   if (a.prazo !== b.prazo) return a.prazo - b.prazo;
 
-  // 3. Critério 3 (Req. 4.3): instante de ingresso da tarefa
+  // Desempate 3: menor instante de ingresso
   if (a.ingresso !== b.ingresso) return a.ingresso - b.ingresso;
 
-  // 4. Critério 4 (Req. 4.3): duração da tarefa
+  // Desempate 4: menor duração
   if (a.duracao !== b.duracao) return a.duracao - b.duracao;
 
   return 0;
 }
 
-// Seleciona a próxima tarefa/servidor para a CPU atual, aplicando sorteio (Critério 5) apenas em empate real
+// Seleciona e remove da lista de candidatos a próxima tarefa ou servidor para a CPU atual, sorteando em caso de empate total
 function selecionarProximaTarefa(candidatos, tarefasExecutandoAnterior, cpuAtual, tickAtual) {
   if (candidatos.length === 0) return null;
 
@@ -1132,6 +1137,7 @@ function selecionarProximaTarefa(candidatos, tarefasExecutandoAnterior, cpuAtual
 
   let escolhida = primeira;
 
+  // Em caso de empate após todos os critérios determinísticos, realiza sorteio
   if (empatadasNoTopo.length > 1) {
     const indiceSorteado = Math.floor(Math.random() * empatadasNoTopo.length);
     escolhida = empatadasNoTopo[indiceSorteado];
@@ -1145,12 +1151,9 @@ function selecionarProximaTarefa(candidatos, tarefasExecutandoAnterior, cpuAtual
   return escolhida;
 }
 
-// ============================================================================
-// PARTE 5: MOTOR DE SIMULAÇÃO POR TICKS (PERIÓDICAS, SERVIDORES E APERIÓDICAS)
-// ============================================================================
-
 const MAX_SNAPSHOTS = 500;
 
+// Salva um snapshot completo do estado atual da simulação para permitir retroceder ticks
 function salvarSnapshot() {
   const snapshot = {
     tickAtual: configSistema.tickAtual,
@@ -1197,6 +1200,7 @@ function salvarSnapshot() {
   if (btnBack && btnBack.disabled) btnBack.disabled = false;
 }
 
+// Avança a simulação em um tick, processando chegadas, recargas de servidores, escalonamento, execução e atualização do Gantt
 function avancarTick(renderizar = true) {
   const deveRenderizar = (renderizar !== false);
 
@@ -1210,7 +1214,7 @@ function avancarTick(renderizar = true) {
   const tick = configSistema.tickAtual;
   log(`--- TICK ${tick} ---`);
 
-  // 1. Identifica quais tarefas/servidores executaram no tick anterior em cada CPU (busca reversa O(1))
+  // Identifica quais tarefas/servidores executaram no tick anterior em cada CPU (busca reversa)
   const tarefasExecutandoAnterior = new Array(configSistema.qtdCpus).fill(null);
   if (tick > 0) {
     for (let i = historicoExecucaoGantt.length - 1; i >= 0; i--) {
@@ -1225,10 +1229,9 @@ function avancarTick(renderizar = true) {
     }
   }
 
-  // 2A. Primeiro atualiza TAREFAS PERIÓDICAS e SERVIDORES (para que recargas no tick atual
-  //     já estejam disponíveis ao testar admissão de aperiódicas/esporádicas que chegam no mesmo tick)
+  // Atualiza primeiro periódicas e servidores para que recargas já estejam válidas no teste de admissão deste tick
   configSistema.tarefas.forEach(t => {
-    // --- A) TAREFAS PERIÓDICAS ---
+    // Ativação inicial e reativação periódica
     if (t.tipoTarefa === "PERIODICA") {
       if (t.execucoesConcluidas >= 10) {
         t.estado = "CONCLUIDA";
@@ -1262,7 +1265,7 @@ function avancarTick(renderizar = true) {
       }
     }
 
-    // --- D) SERVIDORES (BSxx, PSxx, DSxx, SSxx - Req. 2 e 2.1) ---
+    // Ativação e recarga de servidores (BS, PS, DS e SS)
     if (t.tipoTarefa === "SERVIDOR" && t.estado !== "SUSPENSA") {
       if (t.tipoServidor === "BS") {
         if (t.estado === "AGUARDANDO_INGRESSO" && tick >= t.ingresso) {
@@ -1270,7 +1273,7 @@ function avancarTick(renderizar = true) {
           eventosGantt.push({ tick: tick, taskId: t.id, tipo: "INGRESSO" });
         }
       } else if (t.tipoServidor === "PS" || t.tipoServidor === "DS") {
-        // Respeita rigorosamente o offset (ingresso): recarrega em ingresso, ingresso+T, ingresso+2T...
+        // Respeita o offset (ingresso): recarrega em ingresso, ingresso+T, ingresso+2T...
         if (tick >= t.ingresso) {
           const primeiraAtivacao = (t.estado === "AGUARDANDO_INGRESSO");
           const recargaPeriodica = (!primeiraAtivacao && tick >= t.proximoIngresso);
@@ -1288,7 +1291,7 @@ function avancarTick(renderizar = true) {
           }
         }
       } else if (t.tipoServidor === "SS") {
-        // Sporadic Server (SS): inicia com C_s no ingresso e repõe cada parcela q exatamente em t_inicio + T_s
+        // Sporadic Server: inicia com capacidade cheia no ingresso e repõe cada parcela agendada no tick devido
         if (t.estado === "AGUARDANDO_INGRESSO" && tick >= t.ingresso) {
           t.capacidadeRestante = t.capacidadeMaxima;
           t.inicioCicloAtual = tick;
@@ -1317,9 +1320,8 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // 2B. Chegada de TAREFAS APERIÓDICAS e ESPORÁDICAS com Teste de Admissão Dinâmico (Req. 3)
+  // Processa chegada de tarefas aperiódicas e esporádicas via teste de admissão dinâmico
   configSistema.tarefas.forEach(t => {
-    // --- B) TAREFAS APERIÓDICAS (período === 0 - Req. 1.2) ---
     if (t.tipoTarefa === "APERIODICA") {
       if (t.estado === "AGUARDANDO_INGRESSO" && tick >= t.ingresso) {
         const dAbs = tick + t.prazo;
@@ -1347,8 +1349,7 @@ function avancarTick(renderizar = true) {
       }
     }
 
-    // --- C) TAREFAS ESPORÁDICAS (período < 0 - Req. 1.3) ---
-    // Dispara exclusivamente pela lista instantesChegadaAbsolutos (sem duplicar com ingresso/offset)
+    // Dispara ocorrências esporádicas exclusivamente pela lista instantesChegadaAbsolutos
     if (t.tipoTarefa === "ESPORADICA") {
       while (t.indiceProximaChegada < t.instantesChegadaAbsolutos.length &&
              tick >= t.instantesChegadaAbsolutos[t.indiceProximaChegada]) {
@@ -1395,7 +1396,7 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // 2C. Verificação de DEADLINE MISS e registro de tarefas suspensas
+  // Registra perdas de deadline e marcação visual de tarefas suspensas
   configSistema.tarefas.forEach(t => {
     if (t.tipoTarefa !== "SERVIDOR" &&
         (t.estado === "PRONTA" || t.estado === "EXECUTANDO") &&
@@ -1410,7 +1411,7 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // 3. Verifica preempção por expiração de Quantum (Tempo Compartilhado)
+  // Aplica preempção por expiração de quantum para periódicas e servidores
   if (configSistema.quantum > 0) {
     configSistema.tarefas.forEach(t => {
       if ((t.tipoTarefa === "PERIODICA" || t.tipoTarefa === "SERVIDOR") &&
@@ -1428,21 +1429,19 @@ function avancarTick(renderizar = true) {
     });
   }
 
-  // 4. Monta a Fila Global de Tarefas Aperiódicas e Esporádicas prontas (Req. 2.2)
+  // Monta e ordena a fila global de tarefas aperiódicas e esporádicas conforme a política configurada
   const politicaFn = PoliticasAperiodicas[configSistema.politicaAperiodica].comparar;
   let filaAperiodicaGlobal = configSistema.tarefas
     .filter(t => (t.tipoTarefa === "APERIODICA" || t.tipoTarefa === "ESPORADICA") &&
                  (t.estado === "PRONTA" || t.estado === "EXECUTANDO"))
     .sort(politicaFn);
 
-  // Reseta estado visual de aperiódicas/esporádicas que estavam executando no tick anterior para PRONTA
   filaAperiodicaGlobal.forEach(t => {
     t.estado = "PRONTA";
     t.cpuAtual = -1;
   });
 
-  // Regra do Dynamic Sporadic Server (SSxx): ao sair de ocioso com capacidade cheia (ou deadline expirado),
-  // atualiza o deadline para tick + prazo antes da disputa de prioridades sob EDF.
+  // Regra do Dynamic Sporadic Server: ao sair de ocioso com capacidade cheia ou deadline expirado, atualiza deadline antes do escalonamento
   configSistema.tarefas.forEach(s => {
     if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "SS" && s.estado !== "SUSPENSA" && tick >= s.ingresso) {
       if (filaAperiodicaGlobal.length === 0 || s.capacidadeRestante <= 0) {
@@ -1461,8 +1460,7 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // Regra específica do Polling Server (PSxx): somente após seu offset (ingresso),
-  // se a fila aperiódica está vazia, o PS descarta sua capacidade restante até o próximo período.
+  // Regra do Polling Server: descarta a capacidade restante se a fila aperiódica estiver vazia
   configSistema.tarefas.forEach(s => {
     if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "PS" &&
         tick >= s.ingresso &&
@@ -1476,7 +1474,7 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // 5. Monta a Fila de Candidatos à CPU (Periódicas prontas + Servidores elegíveis com trabalho pendente)
+  // Monta a lista de candidatos à CPU (periódicas prontas e servidores elegíveis com fila não vazia)
   let candidatosCPU = configSistema.tarefas.filter(t => {
     if (t.tipoTarefa === "PERIODICA") {
       return t.estado === "PRONTA" || t.estado === "EXECUTANDO";
@@ -1493,7 +1491,7 @@ function avancarTick(renderizar = true) {
   const servidoresExecutadosNesteTick = new Set();
   const tarefasExecutadasNesteTick = new Set();
 
-  // 6. Aloca tarefas/servidores nas CPUs disponíveis (Req. 1.2 e 2.2)
+  // Aloca e executa tarefas ou servidores em cada CPU disponível
   for (let cpu = 0; cpu < configSistema.qtdCpus; cpu++) {
     if (filaAperiodicaGlobal.length === 0) {
       candidatosCPU = candidatosCPU.filter(c => c.tipoTarefa !== "SERVIDOR");
@@ -1539,7 +1537,7 @@ function avancarTick(renderizar = true) {
         }
       }
     } else if (escolhida.tipoTarefa === "SERVIDOR") {
-      // Req. 2.2: Servidor retira uma tarefa da fila global aperiódica/esporádica, tornando-a inacessível aos demais servidores
+      // Retira a tarefa do topo da fila global para atendimento exclusivo por este servidor neste tick
       const tarefaAtendida = filaAperiodicaGlobal.shift();
       servidoresExecutadosNesteTick.add(String(escolhida.id));
 
@@ -1568,7 +1566,7 @@ function avancarTick(renderizar = true) {
         viaServidor: escolhida.id
       });
 
-      // Consome 1 tick da tarefa aperiódica/esporádica
+      // Consome 1 tick da tarefa aperiódica/esporádica atendida e atualiza fila de ocorrências pendentes
       tarefaAtendida.tempoRestanteCPU--;
       if (tarefaAtendida.tempoRestanteCPU <= 0) {
         tarefaAtendida.execucoesConcluidas++;
@@ -1595,7 +1593,7 @@ function avancarTick(renderizar = true) {
         tarefaAtendida.estado = "PRONTA";
       }
 
-      // Consome 1 tick de capacidade do Servidor (exceto Background Server que usa tempo livre)
+      // Consome 1 tick de capacidade do servidor (exceto Background Server) e controla rajada do Sporadic Server
       if (escolhida.tipoServidor !== "BS") {
         escolhida.capacidadeRestante--;
 
@@ -1624,7 +1622,7 @@ function avancarTick(renderizar = true) {
     }
   }
 
-  // 6.1 Tarefas periódicas e servidores que não executaram neste tick voltam para PRONTA e zeram o contador de quantum
+  // Periódicas e servidores que não executaram neste tick voltam para PRONTA e zeram o contador contínuo de quantum
   configSistema.tarefas.forEach(t => {
     if ((t.tipoTarefa === "PERIODICA" || t.tipoTarefa === "SERVIDOR") && !tarefasExecutadasNesteTick.has(String(t.id))) {
       if (t.estado === "EXECUTANDO") {
@@ -1635,8 +1633,7 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // 6.2 Polling Server (PSxx) com múltiplos servidores: se outro servidor esvaziou a fila no passo 6,
-  // qualquer PS já ativo que não executou descarta sua capacidade restante imediatamente.
+  // Polling Server que não executou descarta capacidade restante se outro servidor esvaziou a fila neste tick
   configSistema.tarefas.forEach(s => {
     if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "PS" &&
         tick >= s.ingresso &&
@@ -1651,7 +1648,7 @@ function avancarTick(renderizar = true) {
     }
   });
 
-  // 7. Para Sporadic Servers (SS) que estavam em rajada ativa e pararam neste tick, agenda reposição
+  // Agenda reposição de capacidade para Sporadic Servers que interromperam uma rajada ativa neste tick
   configSistema.tarefas.forEach(s => {
     if (s.tipoTarefa === "SERVIDOR" && s.tipoServidor === "SS" &&
         !servidoresExecutadosNesteTick.has(String(s.id)) && s.ssConsumoAtual > 0) {
@@ -1674,6 +1671,7 @@ function avancarTick(renderizar = true) {
   }
 }
 
+// Restaura o estado da simulação para o tick imediatamente anterior a partir do último snapshot salvo
 function retrocederTick() {
   if (historicoEstados.length === 0) return;
 
@@ -1683,11 +1681,11 @@ function retrocederTick() {
   configSistema.quantum = ultimoEstado.quantum;
   configSistema.politicaAperiodica = ultimoEstado.politicaAperiodica;
 
-  // Restaura os históricos em O(1) truncando apenas o que foi adicionado depois
+  // Trunca os históricos para descartar registros posteriores ao snapshot restaurado
   historicoExecucaoGantt.length = ultimoEstado.ganttLength;
   eventosGantt.length = ultimoEstado.eventosLength;
 
-  // Remove tarefas criadas dinamicamente após o snapshot salvo
+  // Remove tarefas criadas dinamicamente após o snapshot e restaura os campos das demais
   const idsSalvos = new Set(ultimoEstado.tarefas.map(t => t.id));
   configSistema.tarefas = configSistema.tarefas.filter(t => idsSalvos.has(t.id));
 
@@ -1715,16 +1713,17 @@ function retrocederTick() {
   desenharGantt();
 }
 
+// Verifica se a simulação está bloqueada por tarefas ou servidores pendentes suspensos manualmente
 function sistemaSemProgressoPossivel() {
   const tarefasReais = configSistema.tarefas.filter(t => t.tipoTarefa !== "SERVIDOR");
   const pendentes = tarefasReais.filter(t => !tarefaEstaConcluida(t));
 
   if (pendentes.length === 0) return false;
 
-  // Todas as tarefas restantes foram suspensas manualmente
+  // Todas as tarefas restantes estão suspensas
   if (!pendentes.some(t => t.estado !== "SUSPENSA")) return true;
 
-  // Só restam aperiódicas/esporádicas ativas, mas todos os servidores estão suspensos
+  // Restam apenas aperiódicas/esporádicas, mas nenhum servidor está ativo
   const existePeriodicaAtiva = pendentes.some(t => t.tipoTarefa === "PERIODICA" && t.estado !== "SUSPENSA");
   if (!existePeriodicaAtiva) {
     const existeServidorAtivo = configSistema.tarefas.some(
@@ -1736,6 +1735,7 @@ function sistemaSemProgressoPossivel() {
   return false;
 }
 
+// Executa a simulação continuamente até concluir todas as tarefas, detectar bloqueio ou atingir o limite de segurança
 function executarTudo() {
   const maiorPeriodo = configSistema.tarefas.reduce((max, t) => Math.max(max, Math.abs(t.periodo) || 10), 10);
   const maxEventoEsp = configSistema.tarefas.reduce((max, t) => {
@@ -1746,6 +1746,7 @@ function executarTudo() {
   let passos = 0;
   let interrompidoPorBloqueio = false;
 
+  // Acumula logs em lote durante o loop para evitar atualizações custosas no DOM a cada tick
   modoBatchLog = true;
   try {
     while (!todasTarefasConcluidas() && passos < limiteSeguranca) {
@@ -1773,16 +1774,14 @@ function executarTudo() {
   desenharGantt();
 }
 
+// Verifica se todas as tarefas reais (excluindo servidores) já finalizaram suas execuções
 function todasTarefasConcluidas() {
   const tarefasReais = configSistema.tarefas.filter(t => t.tipoTarefa !== "SERVIDOR");
   if (tarefasReais.length === 0) return true;
   return tarefasReais.every(t => tarefaEstaConcluida(t));
 }
 
-// ============================================================================
-// PARTE 6: VISUALIZAÇÃO NO GANTT (PADRÕES DISTINTOS E ALTA LEGIBILIDADE)
-// ============================================================================
-
+// Calcula e renderiza os cartões de métricas de tempo ativo e ocioso para cada CPU
 function atualizarMetricasCPUs() {
   const container = document.getElementById('cpuMetricsContainer');
   container.innerHTML = "";
@@ -1805,7 +1804,7 @@ function atualizarMetricasCPUs() {
   }
 }
 
-// Helper para preencher um retângulo com listras diagonais limpas (padrão visual dos Servidores - Req. 4)
+// Preenche um retângulo no canvas com padrão hachurado diagonal para diferenciar visualmente os servidores
 function preencherHachuradoDiagonal(ctx, x, y, w, h, corFundo) {
   ctx.save();
   ctx.fillStyle = corFundo;
@@ -1830,6 +1829,7 @@ function preencherHachuradoDiagonal(ctx, x, y, w, h, corFundo) {
   ctx.restore();
 }
 
+// Traça o caminho de um retângulo com cantos arredondados no contexto 2D do canvas
 function desenharRetanguloArredondado(ctx, x, y, w, h, r) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
@@ -1844,6 +1844,7 @@ function desenharRetanguloArredondado(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+// Renderiza o diagrama de Gantt completo (eixos, tarefas, servidores, CPUs, eventos e legenda) no canvas
 function desenharGantt() {
   const canvas = document.getElementById('ganttCanvas');
   const ctx = canvas.getContext('2d');
@@ -1851,6 +1852,7 @@ function desenharGantt() {
 
   if (tarefas.length === 0) return;
 
+  // Define a janela de ticks visível respeitando o limite máximo de largura do canvas
   const maxEventoVisivel = eventosGantt.reduce((max, ev) => {
     if (ev.tipo === "DEADLINE" && ev.tick <= configSistema.tickAtual + 15) {
       return Math.max(max, ev.tick);
@@ -1899,18 +1901,16 @@ function desenharGantt() {
     ctx.fillText(`Janela: ticks ${tickInicio}–${tickFim} (limite de largura)`, 10, 18);
   }
 
-  // 1. Eixo X superior, grade vertical e régua replicada na base das tarefas (Req. 2.5)
+  // Desenha o eixo X superior, as linhas verticais da grade e a régua inferior das tarefas
   ctx.font = "12px Arial";
   ctx.textAlign = "center";
   for (let i = 0; i <= ticksExibidos; i++) {
     const t = tickInicio + i;
     const x = marginLeft + i * cellWidth;
 
-    // Rótulo superior
     ctx.fillStyle = "#333333";
     ctx.fillText(t.toString(), x, marginTop - 12);
 
-    // Grade vertical na área de tarefas
     ctx.strokeStyle = "#e5e7eb";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -1918,7 +1918,6 @@ function desenharGantt() {
     ctx.lineTo(x, yBaseTarefas);
     ctx.stroke();
 
-    // Marca de tick e rótulo na base da área de tarefas (logo abaixo do menor ID)
     ctx.strokeStyle = "#333333";
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -1929,7 +1928,6 @@ function desenharGantt() {
     ctx.fillStyle = "#111827";
     ctx.fillText(t.toString(), x, yBaseTarefas + 18);
 
-    // Grade vertical na área das CPUs
     ctx.strokeStyle = "#e5e7eb";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -1938,7 +1936,6 @@ function desenharGantt() {
     ctx.stroke();
   }
 
-  // Linha destacada do eixo X na base das tarefas
   ctx.strokeStyle = "#333333";
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -1946,7 +1943,7 @@ function desenharGantt() {
   ctx.lineTo(marginLeft + ticksExibidos * cellWidth, yBaseTarefas);
   ctx.stroke();
 
-  // 2. Eixo Y - Tarefas e Servidores (menor ID na linha inferior, junto ao eixo X)
+  // Desenha os rótulos e linhas do eixo Y para tarefas e servidores (menor ID junto ao eixo X)
   const tarefasOrdenadasGantt = [...tarefas].sort((a, b) => compararIds(a.id, b.id));
   const indiceTarefaMap = new Map(tarefasOrdenadasGantt.map((t, idx) => [t.id, idx]));
 
@@ -1967,7 +1964,7 @@ function desenharGantt() {
     ctx.strokeRect(marginLeft, y, ticksExibidos * cellWidth, cellHeight);
   });
 
-  // 3. Eixo Y - Processadores
+  // Desenha os rótulos e linhas do eixo Y para cada CPU
   ctx.fillStyle = "#555555";
   ctx.font = "bold 11px Arial";
   ctx.textAlign = "left";
@@ -1984,7 +1981,7 @@ function desenharGantt() {
     ctx.strokeRect(marginLeft, yCpu, ticksExibidos * cellWidth, cellHeight);
   }
 
-  // 4. Desenho dos blocos diferenciados por tipo
+  // Renderiza os blocos de execução, suspensão e ociosidade diferenciados por tipo
   const padPill = cellWidth >= 42 ? 5 : 2;
   historicoExecucaoGantt.forEach(item => {
     if (item.tick < tickInicio || item.tick >= tickFim) return;
@@ -2010,6 +2007,7 @@ function desenharGantt() {
             const pillX = boxX + padPill;
             const pillY = boxY + 4;
 
+            // Desenha etiqueta interna sobre o bloco do servidor indicando CPU e tarefa atendida
             ctx.save();
             desenharRetanguloArredondado(ctx, pillX, pillY, pillW, pillH, 4);
             ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
@@ -2056,6 +2054,7 @@ function desenharGantt() {
       }
     }
 
+    // Desenha o bloco correspondente na linha de status das CPUs (ignora registro espelho viaServidor)
     if (item.cpu !== null && item.cpu !== undefined && !item.viaServidor) {
       const yCpu = yInicioCPUs + item.cpu * cellHeight;
 
@@ -2086,6 +2085,7 @@ function desenharGantt() {
     }
   });
 
+  // Desenha um símbolo preto com contorno branco para manter legibilidade sobre qualquer cor de fundo
   const desenharSimboloPreto = (texto, posX, posY, fonte) => {
     ctx.save();
     ctx.font = fonte;
@@ -2099,7 +2099,7 @@ function desenharGantt() {
     ctx.restore();
   };
 
-  // 5. Desenho dos eventos nos instantes exatos (com símbolo padrão ♦ para sorteio)
+  // Renderiza os marcadores de eventos (ingresso, deadline, conclusão, deadline miss e sorteio)
   eventosGantt.forEach(ev => {
     if (ev.tick < tickInicio || ev.tick > tickFim) return;
     if (ev.tipo !== "DEADLINE" && ev.tick > configSistema.tickAtual + 1) return;
@@ -2127,7 +2127,7 @@ function desenharGantt() {
   desenharLegendaGantt(ctx, yInicioCPUs + alturaCPUs + 30);
 }
 
-// Legenda completa em preto com padrões visuais do Projeto B (Req. 4)
+// Desenha a legenda dos padrões visuais e símbolos na parte inferior do diagrama de Gantt
 function desenharLegendaGantt(ctx, yInicio) {
   ctx.fillStyle = "#000000";
   ctx.font = "bold 12px Arial";
@@ -2154,13 +2154,14 @@ function desenharLegendaGantt(ctx, yInicio) {
   ctx.fillStyle = "#e5e7eb";
   ctx.fillRect(xCoord, yInicio - 10, 14, 12);
   ctx.strokeStyle = "#000000";
-  ctx.lineWidth = 2.2;
+  ctx.lineWidth = 2.2
   ctx.strokeRect(xCoord, yInicio - 10, 14, 12);
   ctx.fillStyle = "#000000";
   ctx.fillText("Aper/Esp", xCoord + 18, yInicio);
 
   xCoord += 72;
   ctx.fillStyle = "#000000";
+  // Desenha o padrão pontilhado na legenda para tarefas suspensas
   for (let px = xCoord; px < xCoord + 14; px += 4) {
     for (let py = yInicio - 9; py < yInicio + 2; py += 4) {
       ctx.fillRect(px, py, 2, 2);
@@ -2199,6 +2200,7 @@ function desenharLegendaGantt(ctx, yInicio) {
   ctx.fillText("Sorteio", xCoord + 13, yInicio);
 }
 
+// Exporta o conteúdo atual do canvas do gráfico de Gantt como uma imagem PNG
 function exportarGanttParaPNG() {
   const canvas = document.getElementById('ganttCanvas');
   if (!canvas || canvas.width === 0 || canvas.height === 0) {
@@ -2206,6 +2208,7 @@ function exportarGanttParaPNG() {
     return;
   }
 
+  // Converte o canvas em Blob e dispara o download via link temporário
   canvas.toBlob(blob => {
     if (!blob) {
       alert("Falha ao gerar o PNG do gráfico.");
@@ -2218,15 +2221,13 @@ function exportarGanttParaPNG() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    // Libera a URL temporária da memória após iniciar o download
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     log("Gráfico de Gantt exportado em PNG com sucesso!");
   }, "image/png");
 }
 
-// ============================================================================
-// PARTE 7: MODIFICAÇÃO DINÂMICA, CRIAÇÃO DE TAREFAS (REQ. 3) E CONSOLE DE LOGS
-// ============================================================================
-
+// Sincroniza os campos globais da interface com a configuração atual do sistema
 function atualizarCamposGlobaisGUI() {
   document.getElementById('selectGlobalAlgo').value = configSistema.algoritmo;
   document.getElementById('inputGlobalQuantum').value = configSistema.quantum;
@@ -2235,6 +2236,7 @@ function atualizarCamposGlobaisGUI() {
   }
 }
 
+// Valida e aplica alterações globais de algoritmo, quantum e política de fila aperiódica
 function aplicarModificacaoGlobal() {
   const novoAlgo = document.getElementById('selectGlobalAlgo').value;
   const novoQuantum = parseIntEstrito(document.getElementById('inputGlobalQuantum').value);
@@ -2245,6 +2247,7 @@ function aplicarModificacaoGlobal() {
     return;
   }
 
+  // Verifica se o conjunto atual de tarefas permanece escalonável sob o novo algoritmo
   const teste = executarTesteEscalonabilidade(
     configSistema.tarefas,
     novoAlgo,
@@ -2257,6 +2260,7 @@ function aplicarModificacaoGlobal() {
     return;
   }
 
+  // Salva o estado anterior para permitir desfazer antes de aplicar as alterações
   salvarSnapshot();
   atualizarPainelEscalonabilidade(teste);
 
@@ -2268,6 +2272,7 @@ function aplicarModificacaoGlobal() {
   desenharGantt();
 }
 
+// Atualiza a lista suspensa de tarefas editáveis preservando a seleção anterior quando possível
 function atualizarDropdownTarefas() {
   const select = document.getElementById('selectTaskEdit');
   const valorAnterior = select.value;
@@ -2276,6 +2281,7 @@ function atualizarDropdownTarefas() {
   configSistema.tarefas.forEach(task => {
     const option = document.createElement('option');
     option.value = task.id;
+    // Exibe a capacidade atual/máxima no rótulo para servidores com orçamento periódico
     const extra = task.tipoTarefa === "SERVIDOR" && task.tipoServidor !== "BS"
       ? ` | Cap: ${task.capacidadeRestante}/${task.capacidadeMaxima}`
       : "";
@@ -2292,11 +2298,13 @@ function atualizarDropdownTarefas() {
   }
 }
 
+// Preenche os campos do formulário de edição com os atributos atuais da tarefa selecionada
 function carregarCamposEdicao() {
   const taskId = document.getElementById('selectTaskEdit').value;
   const task = configSistema.tarefas.find(t => t.id === taskId);
   if (!task) return;
 
+  // Mapeia o estado EXECUTANDO para PRONTA, pois o select não expõe EXECUTANDO diretamente
   const estadosDisponiveis = ["PRONTA", "SUSPENSA", "ESPERANDO_PERIODO"];
   const estadoParaSelect = task.estado === "EXECUTANDO" ? "PRONTA" : task.estado;
   document.getElementById('selectStateEdit').value = estadosDisponiveis.includes(estadoParaSelect) ? estadoParaSelect : "PRONTA";
@@ -2305,6 +2313,7 @@ function carregarCamposEdicao() {
     : Math.max(1, task.tempoRestanteCPU);
   document.getElementById('inputDeadlineEdit').value = task.prazo;
 
+  // Habilita período e lista de eventos apenas para os tipos de tarefa compatíveis
   const inputPeriodo = document.getElementById('inputPeriodEdit');
   if (inputPeriodo) {
     inputPeriodo.value = task.periodo;
@@ -2318,6 +2327,7 @@ function carregarCamposEdicao() {
   }
 }
 
+// Valida e aplica edições manuais em uma tarefa existente após testar sua escalonabilidade
 function aplicarModificacaoTarefa() {
   const taskId = document.getElementById('selectTaskEdit').value;
   const task = configSistema.tarefas.find(t => t.id === taskId);
@@ -2337,7 +2347,7 @@ function aplicarModificacaoTarefa() {
     return;
   }
 
-  // Validação de período (quando editável)
+  // Valida o sinal do período conforme o tipo da tarefa (> 0 para periódicas/servidores, < 0 para esporádicas)
   const inputPeriodo = document.getElementById('inputPeriodEdit');
   let novoPeriodo = task.periodo;
   if (inputPeriodo && !inputPeriodo.disabled) {
@@ -2357,7 +2367,7 @@ function aplicarModificacaoTarefa() {
 
   const novoPeriodoMinimo = task.tipoTarefa === "ESPORADICA" ? Math.abs(novoPeriodo) : 0;
 
-  // Validação de lista_eventos (para esporádicas)
+  // Reinterpreta a lista de eventos esporádicos e recalcula o índice da próxima chegada
   const inputEventos = document.getElementById('inputEventsEdit');
   let novaListaEventos = task.listaEventos;
   let novosInstantesAbsolutos = task.instantesChegadaAbsolutos;
@@ -2374,6 +2384,7 @@ function aplicarModificacaoTarefa() {
       return;
     }
 
+    // Se a tarefa ficar ativa agora, ignora chegadas no tick atual; caso contrário, inclui o tick atual
     const corte = (novoEstado === "PRONTA" || novoEstado === "SUSPENSA")
       ? configSistema.tickAtual
       : configSistema.tickAtual - 1;
@@ -2381,7 +2392,7 @@ function aplicarModificacaoTarefa() {
     novoIndiceProximaChegada = proxIdx === -1 ? novosInstantesAbsolutos.length : proxIdx;
   }
 
-  // Validação de transições de estado inválidas
+  // Bloqueia transições para ESPERANDO_PERIODO quando o tipo da tarefa não possui recarga ou próxima chegada
   if (task.tipoTarefa === "APERIODICA" && novoEstado === "ESPERANDO_PERIODO") {
     alert("Transição inválida: Tarefas aperiódicas não possuem período para entrar em ESPERANDO_PERIODO.");
     return;
@@ -2396,7 +2407,7 @@ function aplicarModificacaoTarefa() {
     return;
   }
 
-  // Ajuste seguro de ciclo, deadline e próximo ingresso conforme a transição
+  // Recalcula início do ciclo, deadline e próximo ingresso conforme a transição de estado escolhida
   const estavaInativa = task.estado === "AGUARDANDO_INGRESSO" || task.estado === "ESPERANDO_PERIODO";
   const ativacaoForcada = estavaInativa && novoEstado === "PRONTA";
 
@@ -2427,7 +2438,7 @@ function aplicarModificacaoTarefa() {
     }
   }
 
-  // Valida viabilidade imediata da instância atual antes de aplicar
+  // Verifica se o tempo restante cabe na janela até o deadline antes do teste global
   if (task.tipoTarefa !== "SERVIDOR" && novoEstado === "PRONTA") {
     const janelaRestante = novoDeadlineAtual - configSistema.tickAtual;
     if (novaDuracao > janelaRestante) {
@@ -2442,7 +2453,7 @@ function aplicarModificacaoTarefa() {
     ? Math.max(task.capacidadeMaxima, novaDuracao)
     : task.capacidadeMaxima;
 
-  // Monta conjunto candidato sem mutar a TCB original antes do teste de admissão
+  // Monta uma cópia do conjunto de tarefas para testar escalonabilidade sem alterar a TCB original
   const conjuntoCandidato = configSistema.tarefas.map(t => {
     if (t.id !== task.id) return t;
     return {
@@ -2498,6 +2509,7 @@ function aplicarModificacaoTarefa() {
     task.tempoRestanteCPU = novaDuracao;
   }
 
+  // Registra marcadores de ingresso e deadline no Gantt quando a tarefa é ativada manualmente
   if (ativacaoForcada) {
     eventosGantt.push({ tick: configSistema.tickAtual, taskId: task.id, tipo: "INGRESSO" });
     if (task.tipoServidor !== "BS") {
@@ -2510,7 +2522,7 @@ function aplicarModificacaoTarefa() {
   desenharGantt();
 }
 
-// Requisito 3 (Projeto B): Criação dinâmica de tarefas durante a simulação com Teste de Escalonabilidade pré-admissão
+// Cria e admite uma nova tarefa durante a simulação após validar os campos e o teste de escalonabilidade/admissão
 function criarNovaTarefaDinamica() {
   try {
     const id = String(document.getElementById('newTaskId').value).trim();
@@ -2537,7 +2549,7 @@ function criarNovaTarefaDinamica() {
 
     const novaTarefa = new TCB(id, cor, ingressoAtual, duracao, periodo, prazo, eventos);
 
-    // 1. Periódicas e Servidores: testa escalonabilidade global (RM/EDF) antes de incluir
+    // Periódicas e servidores passam pelo teste global de escalonabilidade antes da admissão
     if (novaTarefa.tipoTarefa === "PERIODICA" || novaTarefa.tipoTarefa === "SERVIDOR") {
       const conjuntoCandidato = [...configSistema.tarefas, novaTarefa];
       const resultadoTeste = executarTesteEscalonabilidade(
@@ -2564,7 +2576,7 @@ function criarNovaTarefaDinamica() {
         eventosGantt.push({ tick: novaTarefa.deadlineAtual, taskId: novaTarefa.id, tipo: "DEADLINE" });
       }
     } else if (novaTarefa.tipoTarefa === "APERIODICA") {
-      // 2. Aperiódica criada manualmente: executa o teste de admissão dinâmico imediatamente
+      // Aperiódicas passam imediatamente pelo teste de admissão dinâmico nos servidores
       const admissao = testarAdmissaoDinamicaServidor(
         {
           id: novaTarefa.id,
@@ -2591,7 +2603,7 @@ function criarNovaTarefaDinamica() {
       eventosGantt.push({ tick: ingressoAtual, taskId: novaTarefa.id, tipo: "INGRESSO" });
       eventosGantt.push({ tick: novaTarefa.deadlineAtual, taskId: novaTarefa.id, tipo: "DEADLINE" });
     } else if (novaTarefa.tipoTarefa === "ESPORADICA") {
-      // 3. Esporádica criada manualmente: valida existência de servidor e, se houver chegada agora, testa admissão dinâmica
+      // Esporádicas validam o conjunto global e, se houver chegada imediata, testam a admissão no servidor
       const resultadoTeste = executarTesteEscalonabilidade(
         [...configSistema.tarefas, novaTarefa],
         configSistema.algoritmo,
@@ -2631,6 +2643,7 @@ function criarNovaTarefaDinamica() {
       novaTarefa.estado = "AGUARDANDO_INGRESSO";
     }
 
+    // Insere a tarefa e mantém a ordenação decrescente de IDs usada na renderização do Gantt
     configSistema.tarefas.push(novaTarefa);
     configSistema.tarefas.sort((a, b) => compararIds(b.id, a.id));
 
@@ -2656,11 +2669,13 @@ const MAX_LOG_LINES = 500;
 let modoBatchLog = false;
 let bufferBatchLog = [];
 
+// Despeja todas as mensagens acumuladas em modo batch no console de logs de uma só vez
 function descarregarBufferLog() {
   modoBatchLog = false;
   if (bufferBatchLog.length === 0) return;
 
   const logBox = document.getElementById('logOutput');
+  // Usa DocumentFragment para minimizar reflows ao inserir múltiplas linhas no DOM
   const fragment = document.createDocumentFragment();
 
   bufferBatchLog.forEach(msg => {
@@ -2670,6 +2685,7 @@ function descarregarBufferLog() {
   });
 
   logBox.appendChild(fragment);
+  // Remove as linhas mais antigas caso o limite máximo do console seja ultrapassado
   while (logBox.childElementCount > MAX_LOG_LINES) {
     logBox.removeChild(logBox.firstElementChild);
   }
@@ -2677,6 +2693,7 @@ function descarregarBufferLog() {
   bufferBatchLog = [];
 }
 
+// Registra uma mensagem no console de logs da interface ou no buffer quando o modo batch está ativo
 function log(mensagem) {
   if (modoBatchLog) {
     if (bufferBatchLog.length >= MAX_LOG_LINES) {
